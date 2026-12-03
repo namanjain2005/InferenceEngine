@@ -1214,3 +1214,82 @@ Use `--prefill-attention v2-vs-cutlass` for the direct CUTLASS comparison.
 The backend is opt-in and the existing `flash` path remains the default; the
 measured crossover on these shapes is between 2K and 4K, and FlashV2 is the
 faster choice at 4K–8K.
+## Optimized FP16 decode attention and adaptive split-KV (working tree)
+
+Change summary: improved decode attention for FP16 KV cache. Added
+`attention_decode_flash_v2_f16_64` - a 128-thread, one-CTA-per-query-head
+kernel for head_dim 64 that keeps the FP32 output accumulator in registers,
+stages Q/K/V tiles in shared memory with vectorized 16-byte loads, and uses
+warp-shuffle online softmax with fewer barriers than the old decode kernel.
+Added adaptive split-KV scheduling (`decode_split_config`) that targets ~80
+SMs worth of CTAs with 256-1024 token chunks, replacing the fixed 1024-token
+split. The old decode split-kv CUDA macro now accepts `chunk_size` so F32 and
+D=128 FP16 split-kv paths also benefit from adaptive scheduling. For D=128, the
+v2 decode kernel regressed on V100 due to 33KB shared-memory occupancy; the
+dispatch keeps the old D=128 baseline kernel and uses adaptive split-kv
+scheduling, while D=64 uses the new kernel.
+
+Environment: Tesla V100-SXM2-32GB GPU 1, CUDA 12.4, driver 550.144.03.
+Attention/cache FP16 for the f16 microbench; prompt-suite configs as listed.
+
+### Decode microbench (old vs new, FP16 attention/cache, median of 5 samples x 20 iters)
+
+| Shape | Seq | Old baseline | New baseline | Old split-KV | New split-KV | New base/old | New split/old | Max diff new base/split |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0.5B (14/2, D=64) | 1023 | 0.1268ms | 0.1090ms | 0.1332ms | 0.0471ms | 1.16x | 2.83x | 1.192e-7 |
+| 0.5B (14/2, D=64) | 1024 | 0.1258ms | 0.1098ms | 0.1317ms | 0.0477ms | 1.15x | 2.76x | 5.960e-8 |
+| 0.5B (14/2, D=64) | 2048 | 0.2367ms | 0.2038ms | 0.1325ms | 0.0595ms | 1.16x | 2.23x | 0.000e0 |
+| 0.5B (14/2, D=64) | 4096 | 0.4577ms | 0.3919ms | 0.1329ms | 0.0912ms | 1.17x | 1.46x | 0.000e0 |
+| 0.5B (14/2, D=64) | 8192 | 0.8215ms | 0.7677ms | 0.1277ms | 0.1237ms | 1.07x | 1.03x | 0.000e0 |
+| 1.5B/3B (12/2, D=128) | 1023 | 0.1061ms | 0.1257ms | 0.1135ms | 0.0567ms | 0.84x | 2.00x | 2.384e-7 |
+| 1.5B/3B (12/2, D=128) | 1024 | 0.1057ms | 0.1241ms | 0.1112ms | 0.0503ms | 0.85x | 2.21x | 5.960e-8 |
+| 1.5B/3B (12/2, D=128) | 2048 | 0.1982ms | 0.2345ms | 0.1128ms | 0.0604ms | 0.85x | 1.87x | 5.960e-8 |
+| 1.5B/3B (12/2, D=128) | 4096 | 0.3830ms | 0.4153ms | 0.1126ms | 0.0877ms | 0.92x | 1.28x | 5.960e-8 |
+| 1.5B/3B (12/2, D=128) | 8192 | 1.0096ms | 1.0681ms | 0.1556ms | 0.1637ms | 0.95x | 0.95x | 5.960e-8 |
+| 7B (28/4, D=128) | 1023 | 0.1055ms | 0.1070ms | 0.1116ms | 0.0557ms | 0.99x | 2.00x | 5.960e-8 |
+| 7B (28/4, D=128) | 1024 | 0.1063ms | 0.1050ms | 0.1129ms | 0.0550ms | 1.01x | 2.05x | 1.192e-7 |
+| 7B (28/4, D=128) | 2048 | 0.1971ms | 0.1977ms | 0.1134ms | 0.0904ms | 1.00x | 1.25x | 5.960e-8 |
+| 7B (28/4, D=128) | 4096 | 0.5149ms | 0.5154ms | 0.1543ms | 0.1557ms | 1.00x | 0.99x | 5.960e-8 |
+| 7B (28/4, D=128) | 8192 | 1.0148ms | 1.0149ms | 0.1693ms | 0.1692ms | 1.00x | 1.00x | 0.000e0 |
+
+D=64 gets both kernel and scheduling wins. D=128 baseline is kept on the old
+kernel after a v2 shared-memory-occupancy regression; D=128 split-kv keeps the
+old kernel but uses adaptive chunking, which helps most near 1K-2K where the
+old fixed 1024-token split underfilled the GPU.
+
+### End-to-end prompt suite (BASE_PROMPTS.txt, 12 prompts, --max-tokens 48, --prefill-attention flash-vs-v2, --decode-attention auto)
+
+Correctness: 107/108 token-ID comparisons identical, 0 non-finite logits. The
+single divergence is 3B cuBLAS prompt 4 at token 42, the same greedy near-tie
+seen before this change.
+
+| Config | New identical | Old identical | Avg decode tok/s old | Avg decode tok/s new | New/old decode |
+|---|---:|---:|---:|---:|---:|
+| 0.5B F32 custom | 12/12 | 12/12 | 134.68 | 139.56 | 1.036x |
+| 0.5B FP16 cuBLAS | 12/12 | 12/12 | 111.77 | 127.69 | 1.142x |
+| 1.5B FP16 custom | 12/12 | 12/12 | 52.05 | 52.19 | 1.003x |
+| 1.5B FP16 cuBLAS | 12/12 | 12/12 | 85.94 | 95.21 | 1.108x |
+| 3B FP16 custom | 12/12 | 12/12 | 30.47 | 30.45 | 0.999x |
+| 3B FP16 cuBLAS | 11/12 | 11/12 | 60.34 | 58.64 | 0.972x |
+| 7B FP16 custom | 12/12 | 12/12 | 17.38 | 17.39 | 1.001x |
+| 7B FP16 cuBLAS | 12/12 | 12/12 | 36.91 | 37.04 | 1.004x |
+| 14B INT8 custom | 12/12 | 12/12 | 20.97 | 20.96 | 1.000x |
+
+Decode speedup is largest where attention is a larger fraction of decode time
+(small FP16 cuBLAS configs) and where the D=64 v2 kernel applies. Custom-GEMV
+and larger D=128 models are dominated by projection cost in these short decode
+runs; split-kv adaptive scheduling still improves long-context split-kv
+microbench cases as shown above.
+
+### Validation
+
+| Check | Result |
+|---|---|
+| `cargo test --all-targets` | Passed. |
+| `nvcc -ptx -arch=compute_70 -std=c++17 -O3 src/kernels/layer/attention.cu` | Passed. |
+| F16 decode correctness check (D=64/128, 7 seq lengths x 4 shapes) | Max f32-vs-f16 diff 5.929e-5 (expected f16 storage rounding); baseline-vs-split max diff 2.384e-7. |
+| Prefill edge check `attention_prefill_edge_check` | Passed; worst max abs diff 3.154e-4 for Flash and FlashV2, unchanged. |
+| Full BASE_PROMPTS 9 configs (new) | 107/108 identical; 0 non-finite; same 3B/cuBLAS prompt-4 near-tie. |
+| Full BASE_PROMPTS 9 configs (old) | Same correctness pattern for comparison. |
+
+Raw logs: `benchmark-results/decode-v2-2026-12-03/`.

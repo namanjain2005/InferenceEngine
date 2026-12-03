@@ -9,9 +9,10 @@ Older milestones, ablations, and historical runs remain in
 ## Current scope
 
 - **Default prefill path**: `flash` (fused GQA FlashAttention; WMMA FP16 path with `--attention-format f16` on supported shapes).
-- **New opt-in path**: `flash-v2` (query-tiled FlashAttention-2-style FP16 causal prefill for V100, head dim 64/128).
-- **Direct alternatives compared here**: CUTLASS FMHA and split-KV prefill (as measured in the same isolated benchmark).
-- **Not in this file**: older custom-vs-cuBLAS prefill milestones, split-KV decode history, and earlier FlashAttention/CUTLASS bring-up logs. See [`HISTORY_BENCHMARK.md`](HISTORY_BENCHMARK.md).
+- **New opt-in prefill path**: `flash-v2` (query-tiled FlashAttention-2-style FP16 causal prefill for V100, head dim 64/128).
+- **Direct prefill alternatives compared here**: CUTLASS FMHA and split-KV prefill (as measured in the same isolated benchmark).
+- **Decode attention**: Flash-style online-softmax decode with auto/baseline/split-kv; FP16 D=64 uses the optimized v2 decode kernel and adaptive split-KV scheduling.
+- **Not in this file**: older custom-vs-cuBLAS prefill milestones, earlier split-KV decode bring-up, and earlier FlashAttention/CUTLASS bring-up logs. See [`HISTORY_BENCHMARK.md`](HISTORY_BENCHMARK.md).
 
 ## Measurement protocol
 
@@ -331,3 +332,34 @@ The backend is opt-in and the existing `flash` path remains the default; the
 measured crossover on these shapes is between 2K and 4K, and FlashV2 is the
 faster choice at 4K–8K. Raw logs are in
 [`benchmark-results/flash-v2-prefill-2026-12-03`](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/flash-v2-prefill-2026-12-03).
+
+## Current decode attention (2026-12-03)
+
+FP16 decode uses Flash-style online softmax. `--decode-attention auto` selects
+split-KV for `seq_len >= 2048`. The D=64 FP16 path uses an optimized 128-thread
+decode kernel with register-resident FP32 output, vectorized K/V tile loads, and
+fewer barriers; split-KV uses adaptive chunk sizing targeting ~80 V100 SMs.
+D=128 keeps the old baseline kernel for occupancy but uses adaptive split-KV
+chunking.
+
+Isolated FP16 decode microbench, median of 5 samples x 20 iterations, Tesla
+V100-SXM2-32GB GPU 1:
+
+| Shape | Seq | Old baseline | New baseline | Old split-KV | New split-KV | New/old split-KV |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.5B (14/2, D=64) | 1024 | 0.1258ms | 0.1098ms | 0.1317ms | 0.0477ms | 2.76x |
+| 0.5B (14/2, D=64) | 4096 | 0.4577ms | 0.3919ms | 0.1329ms | 0.0912ms | 1.46x |
+| 0.5B (14/2, D=64) | 8192 | 0.8215ms | 0.7677ms | 0.1277ms | 0.1237ms | 1.03x |
+| 1.5B/3B (12/2, D=128) | 1024 | 0.1057ms | 0.1241ms | 0.1112ms | 0.0503ms | 2.21x |
+| 1.5B/3B (12/2, D=128) | 4096 | 0.3830ms | 0.4153ms | 0.1126ms | 0.0877ms | 1.28x |
+| 1.5B/3B (12/2, D=128) | 8192 | 1.0096ms | 1.0681ms | 0.1556ms | 0.1637ms | 0.95x |
+| 7B (28/4, D=128) | 1024 | 0.1063ms | 0.1050ms | 0.1129ms | 0.0550ms | 2.05x |
+| 7B (28/4, D=128) | 4096 | 0.5149ms | 0.5154ms | 0.1543ms | 0.1557ms | 0.99x |
+| 7B (28/4, D=128) | 8192 | 1.0148ms | 1.0149ms | 0.1693ms | 0.1692ms | 1.00x |
+
+End-to-end full `BASE_PROMPTS.txt` (12 prompts, max 48 tokens, f16
+attention/cache, `--decode-attention auto`) showed 107/108 identical token-ID
+comparisons, 0 non-finite logits, and decode tok/s changes of 1.14x (0.5B FP16
+cuBLAS), 1.11x (1.5B FP16 cuBLAS), ~1.00x on custom/large D=128 configs where
+projection cost dominates short decode. Raw logs:
+[`benchmark-results/decode-v2-2026-12-03`](benchmark-results/decode-v2-2026-12-03).

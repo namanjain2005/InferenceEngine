@@ -1,5 +1,6 @@
 // CUDA-core online-softmax attention for decode and the FP32 fallback. Each
 // CTA owns one query head and streams bounded K/V tiles.
+#include <cuda_fp16.h>
 constexpr int WARP_SIZE = 32;
 
 template <typename T>
@@ -326,12 +327,12 @@ __device__ void attention_flash_one_query_split(
 #define DEFINE_SPLIT_KV(T, SUFFIX) \
 extern "C" __global__ void attention_decode_split_kv_##SUFFIX( \
     const T* q, const T* k_cache, const T* v_cache, float* partial_output, \
-    float* partial_stats, int seq_len, int kv_dim, int head_dim, int heads_per_kv, float scale) \
+    float* partial_stats, int seq_len, int kv_dim, int head_dim, int heads_per_kv, float scale, int chunk_size) \
 { \
     extern __shared__ float shared[]; \
     const int query_head = blockIdx.x; \
-    const int chunk_start = blockIdx.y * SPLIT_KV_CHUNK_SIZE; \
-    const int chunk_end = min(seq_len, chunk_start + SPLIT_KV_CHUNK_SIZE); \
+    const int chunk_start = blockIdx.y * chunk_size; \
+    const int chunk_end = min(seq_len, chunk_start + chunk_size); \
     attention_flash_one_query_split<256, T>(q, k_cache, v_cache, query_head, 0, 0, 1, \
         blockIdx.y, (int)gridDim.x, kv_dim, head_dim, heads_per_kv, scale, chunk_start, chunk_end, \
         partial_output, partial_stats, shared); \
@@ -479,6 +480,202 @@ extern "C" __global__ void attention_decode_split_kv_reduce_f16(
     __shared__ float merged[2];
     attention_decode_split_kv_reduce_body<unsigned short>(partial_output, partial_stats, output,
         num_splits, num_query_heads, head_dim, merged);
+}
+
+// Optimized FP16 decode: 1 CTA per query head, 128 threads. Each thread owns
+// one output dimension (for D=64/128), keeping the FP32 output accumulator in
+// registers. K/V tiles are loaded cooperatively into shared memory with
+// vectorized 16-byte loads. Online softmax uses warp shuffles. Shared layout:
+// q_sh[D] + kv_tile[TILE*D] + scores[TILE] + reduce[2].
+template <int HEAD_DIM, int TILE_SIZE>
+__device__ void attention_decode_flash_v2_f16_body(
+    const unsigned short* __restrict__ q,
+    const unsigned short* __restrict__ k_cache,
+    const unsigned short* __restrict__ v_cache,
+    unsigned short* __restrict__ output,
+    float* __restrict__ partial_output,
+    float* __restrict__ partial_stats,
+    int query_row,
+    int query_head,
+    int num_query_heads,
+    int kv_dim,
+    int heads_per_kv,
+    float scale,
+    int chunk_start,
+    int chunk_end,
+    int split_index,
+    int num_splits,
+    int partial_rows,
+    int local_row) {
+  constexpr int kThreads = 128;
+  constexpr int kVecsPerRow = HEAD_DIM / 8; // 8 halfs per uint4
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int warps_per_block = kThreads / WARP_SIZE;
+  const int kv_head = query_head / heads_per_kv;
+  const bool active_dim = tid < HEAD_DIM;
+  const int d_out = tid;
+
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  __half* q_sh = reinterpret_cast<__half*>(smem_raw);                          // [HEAD_DIM]
+  __half* kv_tile = q_sh + HEAD_DIM;                                            // [TILE_SIZE, HEAD_DIM]
+  float* scores = reinterpret_cast<float*>(kv_tile + TILE_SIZE * HEAD_DIM);    // [TILE_SIZE]
+  float* reduce = scores + TILE_SIZE;                                           // [2]
+
+  // Load Q once.
+  for (int d = tid; d < HEAD_DIM; d += kThreads)
+    q_sh[d] = reinterpret_cast<const __half*>(q)[(query_row * num_query_heads + query_head) * HEAD_DIM + d];
+
+  float acc = 0.0f;
+  float running_max = -1.0e30f;
+  float running_sum = 0.0f;
+  __syncthreads();
+
+  for (int tile_start = chunk_start; tile_start < chunk_end; tile_start += TILE_SIZE) {
+    const int tile_len = min(TILE_SIZE, chunk_end - tile_start);
+
+    // Cooperative K load.
+    const int vecs_total = TILE_SIZE * kVecsPerRow;
+    for (int vec = tid; vec < vecs_total; vec += kThreads) {
+      const int key = vec / kVecsPerRow;
+      const int col = vec - key * kVecsPerRow;
+      uint4 val = make_uint4(0, 0, 0, 0);
+      if (key < tile_len) {
+        const int key_pos = tile_start + key;
+        const int offset = key_pos * kv_dim + kv_head * HEAD_DIM + col * 8;
+        val = *reinterpret_cast<const uint4*>(reinterpret_cast<const unsigned short*>(k_cache) + offset);
+      }
+      reinterpret_cast<uint4*>(kv_tile)[vec] = val;
+    }
+    __syncthreads();
+
+    // Scores: each warp owns keys, lanes reduce over D.
+    for (int j = warp; j < tile_len; j += warps_per_block) {
+      float dot = 0.0f;
+      const __half* k_row = kv_tile + j * HEAD_DIM;
+      for (int d = lane; d < HEAD_DIM; d += WARP_SIZE)
+        dot = fmaf(__half2float(q_sh[d]), __half2float(k_row[d]), dot);
+      for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
+        dot += __shfl_down_sync(0xffffffff, dot, offset);
+      if (lane == 0) scores[j] = dot * scale;
+    }
+    __syncthreads();
+
+    // Online softmax: one warp finds max and sum of exp.
+    float tile_max = -1.0e30f;
+    if (tid < WARP_SIZE) {
+      float local_max = -1.0e30f;
+      for (int j = tid; j < tile_len; j += WARP_SIZE) local_max = fmaxf(local_max, scores[j]);
+      for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
+        local_max = fmaxf(local_max, __shfl_down_sync(0xffffffff, local_max, offset));
+      if (lane == 0) reduce[0] = local_max;
+    }
+    __syncthreads();
+    tile_max = reduce[0];
+
+    if (tid < WARP_SIZE) {
+      float local_sum = 0.0f;
+      for (int j = tid; j < tile_len; j += WARP_SIZE) {
+        float p = expf(scores[j] - tile_max);
+        scores[j] = p;
+        local_sum += p;
+      }
+      for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
+        local_sum += __shfl_down_sync(0xffffffff, local_sum, offset);
+      if (lane == 0) reduce[1] = local_sum;
+    }
+    __syncthreads();
+    const float tile_sum = reduce[1];
+
+    const float next_max = fmaxf(running_max, tile_max);
+    const float old_scale = expf(running_max - next_max);
+    const float tile_scale = expf(tile_max - next_max);
+    running_sum = old_scale * running_sum + tile_scale * tile_sum;
+    running_max = next_max;
+
+    // Load V over kv_tile.
+    for (int vec = tid; vec < vecs_total; vec += kThreads) {
+      const int key = vec / kVecsPerRow;
+      const int col = vec - key * kVecsPerRow;
+      uint4 val = make_uint4(0, 0, 0, 0);
+      if (key < tile_len) {
+        const int key_pos = tile_start + key;
+        const int offset = key_pos * kv_dim + kv_head * HEAD_DIM + col * 8;
+        val = *reinterpret_cast<const uint4*>(reinterpret_cast<const unsigned short*>(v_cache) + offset);
+      }
+      reinterpret_cast<uint4*>(kv_tile)[vec] = val;
+    }
+    __syncthreads();
+
+    // Accumulate output in registers. All threads read scores; active dim reads V column.
+    if (active_dim) {
+      float a = old_scale * acc;
+      for (int j = 0; j < tile_len; ++j)
+        a = fmaf(tile_scale * scores[j], __half2float(kv_tile[j * HEAD_DIM + d_out]), a);
+      acc = a;
+    }
+    __syncthreads(); // scores/kv_tile reused next iteration
+  }
+
+  if (partial_output != nullptr) {
+    const int partial_index = split_index * partial_rows * num_query_heads + local_row * num_query_heads + query_head;
+    if (tid == 0) {
+      partial_stats[partial_index * 2] = running_max;
+      partial_stats[partial_index * 2 + 1] = running_sum;
+    }
+    if (active_dim)
+      partial_output[partial_index * HEAD_DIM + d_out] = acc;
+  } else if (active_dim) {
+    const int out_base = (query_row * num_query_heads + query_head) * HEAD_DIM;
+    reinterpret_cast<__half*>(output)[out_base + d_out] = __float2half(acc / running_sum);
+  }
+}
+
+extern "C" __global__ void attention_decode_flash_v2_f16_64(
+    const unsigned short* q, const unsigned short* k_cache, const unsigned short* v_cache,
+    unsigned short* output, int seq_len, int kv_dim, int head_dim_unused, int heads_per_kv, float scale) {
+  (void)head_dim_unused;
+  attention_decode_flash_v2_f16_body<64, 256>(
+      q, k_cache, v_cache, output, nullptr, nullptr, 0, blockIdx.x, gridDim.x, kv_dim,
+      heads_per_kv, scale, 0, seq_len, 0, 1, 1, 0);
+}
+
+extern "C" __global__ void attention_decode_flash_v2_f16_128(
+    const unsigned short* q, const unsigned short* k_cache, const unsigned short* v_cache,
+    unsigned short* output, int seq_len, int kv_dim, int head_dim_unused, int heads_per_kv, float scale) {
+  (void)head_dim_unused;
+  attention_decode_flash_v2_f16_body<128, 128>(
+      q, k_cache, v_cache, output, nullptr, nullptr, 0, blockIdx.x, gridDim.x, kv_dim,
+      heads_per_kv, scale, 0, seq_len, 0, 1, 1, 0);
+}
+
+extern "C" __global__ void attention_decode_split_kv_v2_f16_64(
+    const unsigned short* q, const unsigned short* k_cache, const unsigned short* v_cache,
+    float* partial_output, float* partial_stats, int seq_len, int kv_dim,
+    int head_dim_unused, int heads_per_kv, float scale, int chunk_size) {
+  (void)head_dim_unused;
+  const int split = blockIdx.y;
+  const int splits = gridDim.y;
+  const int chunk_start = split * chunk_size;
+  const int chunk_end = min(seq_len, chunk_start + chunk_size);
+  attention_decode_flash_v2_f16_body<64, 256>(
+      q, k_cache, v_cache, nullptr, partial_output, partial_stats, 0, blockIdx.x, gridDim.x, kv_dim,
+      heads_per_kv, scale, chunk_start, chunk_end, split, splits, 1, 0);
+}
+
+extern "C" __global__ void attention_decode_split_kv_v2_f16_128(
+    const unsigned short* q, const unsigned short* k_cache, const unsigned short* v_cache,
+    float* partial_output, float* partial_stats, int seq_len, int kv_dim,
+    int head_dim_unused, int heads_per_kv, float scale, int chunk_size) {
+  (void)head_dim_unused;
+  const int split = blockIdx.y;
+  const int splits = gridDim.y;
+  const int chunk_start = split * chunk_size;
+  const int chunk_end = min(seq_len, chunk_start + chunk_size);
+  attention_decode_flash_v2_f16_body<128, 128>(
+      q, k_cache, v_cache, nullptr, partial_output, partial_stats, 0, blockIdx.x, gridDim.x, kv_dim,
+      heads_per_kv, scale, chunk_start, chunk_end, split, splits, 1, 0);
 }
 
 // V100-compatible, Tensor Core FlashAttention-style prefill. A CTA owns four

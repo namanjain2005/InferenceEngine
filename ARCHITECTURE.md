@@ -132,6 +132,8 @@ Implemented in `src/kernels/layer/attention.cu` as `attention_prefill_flash_v2_g
 | `Baseline` | `--decode-attention baseline` | One CTA/query-head decode path. |
 | `SplitKv` | `--decode-attention split-kv` | Splits KV cache across chunks and reduces partials. |
 
+FP16 decode (head dim 64) uses an optimized 128-thread kernel with register-resident FP32 output, vectorized K/V tile loads, and warp-shuffle online softmax. D=128 keeps the old baseline kernel for shared-memory occupancy. Split-KV uses adaptive chunk sizing (256-1024 tokens, targeting ~80 V100 SMs) in both FP32 and FP16 paths.
+
 ## Build and runtime compilation
 
 `build.rs` compiles `src/kernels/layer/cutlass_attention.cu` into SM70 PTX using NVCC and the vendored CUTLASS submodule. It applies a small overlay patch for the GQA batch hook case, then exports `CUTLASS_ATTENTION_PTX` for runtime loading.
