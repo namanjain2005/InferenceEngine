@@ -946,3 +946,30 @@ and decode timings are in
 [`benchmark-results/split-kv-decode-2026-12-03/prefill-context-comparison.csv`](benchmark-results/split-kv-decode-2026-12-03/prefill-context-comparison.csv).
 All eight raw baseline/auto context logs are in the same result directory and
 use the prefix `prefill-contexts-qwen2.5-`.
+
+### Optional split-KV GEMM prefill
+
+Implemented an opt-in causal split-KV prefill backend. Each query tile computes
+partial online-softmax outputs over 2,048-token K/V partitions, then reduces
+them with a stable online-softmax merge. FP32 and FP16 attention/cache formats
+are supported. `--prefill-attention split-kv` selects it and
+`flash-vs-split-kv` runs an A/B; the existing Flash path remains the default.
+
+Validation on Tesla V100-SXM2-32GB GPU 1, CUDA 12.4, driver 550.144.03:
+
+| Check | Result |
+|---|---|
+| `cargo test --all-targets` | Passed: 2 library tests; main and all three example targets compiled and ran their zero-test harnesses. |
+| `BASE_PROMPTS.txt`, Qwen2.5 0.5B/1.5B/3B F32 weights | 12/12 prompts per model. Flash/split-KV token IDs matched on custom and cuBLAS linear paths; no non-finite logits. |
+| `BASE_PROMPTS.txt`, Qwen2.5 7B/14B INT8 weights | 12/12 prompts per model. Flash/split-KV output token IDs matched; no non-finite logits. Custom linear used due to memory limits. |
+| Three-repeat GEMM context A/B, 0.5B/1.5B/3B F32 and 7B/14B INT8 | Passed context boundaries at 2,047/2,048/2,049 tokens and long contexts through 8,192 (shape subsets archived in raw logs). Same generated token for each case; no non-finite logits. |
+| Three-repeat GEMM context A/B, 0.5B FP16 | Passed at 2,047/2,048/2,049/4,096/8,192. Same generated token; no non-finite logits; max absolute logit error 0.1939 at 8,192. Split-KV was slower (0.41–0.68x Flash/split ratio). |
+| Decode split-KV shared-helper regression, 0.5B F32 | Baseline vs split-KV decode on all 12 prompts with max 4 generated tokens; output text matched 12/12, including 1K/4K/8K prompts. |
+
+In the FP32 prefill context and prompt measurements, split-KV performance was
+near parity with Flash (mostly 0.97–1.04x Flash/split), with no stable
+crossover. The generic FP16 split path regressed significantly. The backend
+therefore stays opt-in and no automatic prefill threshold was introduced.
+The detailed context table, long-prompt timings, setup, commands, and raw logs
+are documented in [`BENCHMARK.md`](BENCHMARK.md) and
+[`benchmark-results/split-kv-decode-2026-12-03`](benchmark-results/split-kv-decode-2026-12-03).

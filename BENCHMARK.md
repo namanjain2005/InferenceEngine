@@ -855,3 +855,121 @@ Raw output is archived in
 [`prefill-contexts-qwen2.5-1.5b-baseline-f32.log`](benchmark-results/split-kv-decode-2026-12-03/prefill-contexts-qwen2.5-1.5b-baseline-f32.log),
 [`prefill-contexts-qwen2.5-1.5b-auto-f32.log`](benchmark-results/split-kv-decode-2026-12-03/prefill-contexts-qwen2.5-1.5b-auto-f32.log),
 and matching baseline/auto logs for 3B, 7B, and 14B in that directory.
+
+## Split-KV attention for GEMM prefill
+
+This change adds an optional split-KV implementation for causal GEMM prefill.
+It divides each query row's key/value range into 2,048-token chunks, computes
+partial online-softmax outputs independently, then merges the partials with
+the same numerically stable online-softmax rule. Query rows are grouped in
+tiles of 256, which bounds temporary partial-output and statistics storage.
+FP32 and FP16 Q/K/V/cache formats are supported. The existing FlashAttention
+GEMM prefill remains the default; choose the new path with
+`--prefill-attention split-kv`, or compare it against Flash with
+`--prefill-attention flash-vs-split-kv`.
+
+### Measurement setup and result
+
+Measurements used Tesla V100-SXM2-32GB GPU 1, CUDA 12.4, driver 550.144.03.
+The two paths received identical input tokens and weights. Context benchmarks
+used custom linear, `--prefill gemm`, `--max-tokens 1`, and
+`--bench-prefill --bench-repeat 3`; the reported time is the median prefill
+call. Q/K/V and cache were FP32 except for the explicitly labeled 0.5B FP16
+run. Projection weights were F32 for 0.5B/1.5B/3B and INT8 for 7B/14B.
+The generated token comparison checks the post-prefill next token. No
+non-finite logits occurred.
+
+Each cell is Flash / split-KV median latency. The last column is max absolute
+logit difference and generated token agreement for that input length.
+
+| Model / format | Context | Flash / split-KV | Flash/split | Max logit diff; token agreement |
+|---|---:|---:|---:|---|
+| Qwen2.5-0.5B / F32 | 1,023 | 237.00 / 240.82 ms | 0.98x | 0; same |
+|  | 2,047 | 622.97 / 632.53 ms | 0.98x | 0; same |
+|  | 2,048 | 622.31 / 633.08 ms | 0.98x | 0; same |
+|  | 2,049 | 627.80 / 639.57 ms | 0.98x | 2.134e-5; same |
+|  | 4,096 | 1.75 / 1.80 s | 0.97x | 5.698e-5; same |
+|  | 8,192 | 5.80 / 5.95 s | 0.98x | 4.756e-4; same |
+| Qwen2.5-1.5B / F32 | 1,023 | 720.47 / 726.60 ms | 0.99x | 0; same |
+|  | 2,047 | 1.58 / 1.61 s | 0.98x | 0; same |
+|  | 2,048 | 1.58 / 1.61 s | 0.98x | 0; same |
+|  | 2,049 | 1.62 / 1.65 s | 0.98x | 2.670e-5; same |
+|  | 4,096 | 3.72 / 3.76 s | 0.99x | 7.105e-5; same |
+|  | 8,192 | 10.34 / 10.10 s | 1.02x | 1.665e-4; same |
+| Qwen2.5-3B / F32 | 2,047 | 2.97 / 3.01 s | 0.99x | 0; same |
+|  | 2,048 | 2.97 / 3.02 s | 0.98x | 0; same |
+|  | 2,049 | 3.01 / 3.07 s | 0.98x | 6.723e-5; same |
+|  | 8,192 | 18.41 / 17.96 s | 1.03x | 6.643e-5; same |
+| Qwen2.5-7B / INT8 | 2,047 | 6.23 / 6.27 s | 0.99x | 0; same |
+|  | 2,048 | 6.23 / 6.27 s | 0.99x | 0; same |
+|  | 2,049 | 6.32 / 6.37 s | 0.99x | 1.259e-4; same |
+|  | 8,192 | 33.73 / 33.01 s | 1.02x | 9.675e-4; same |
+| Qwen2.5-14B / INT8 | 2,047 | 12.95 / 13.03 s | 0.99x | 0; same |
+|  | 2,048 | 12.95 / 13.03 s | 0.99x | 0; same |
+|  | 2,049 | 13.12 / 13.22 s | 0.99x | 9.394e-5; same |
+|  | 8,192 | 74.15 / 72.48 s | 1.02x | 2.975e-4; same |
+
+The 0.5B FP16 run completed at 2,047, 2,048, 2,049, 4,096, and 8,192
+tokens. Flash / split-KV times were 425.17/625.82, 426.37/627.16,
+429.17/634.94, 945.88/1,770, and 2,450/5,910 ms. Output tokens agreed and
+logits were finite, but max logit error reached 0.1939 at 8K; this generic
+split kernel was 1.47–2.44x slower than the existing FP16 fused GQA prefill,
+so FP16 users should retain Flash.
+
+For FP32, the split path was within a few percent of Flash in the measured
+cases, with small wins at some 8K shapes and small losses elsewhere. It did
+not establish a reliable performance win or a crossover threshold. Keep it
+opt-in and leave the existing Flash path as the default. The 0.5B FP16 result
+also argues against automatically selecting this generic implementation for
+FP16.
+
+The complete `BASE_PROMPTS.txt` end-to-end suite was run with
+`--max-tokens 16 --linear both` on 0.5B/1.5B/3B using F32 weights and on
+7B/14B using INT8 weights (custom linear only for the memory-constrained
+7B/14B runs). Decode attention was pinned to `baseline` to isolate prefill.
+All 12 prompts completed on each model, generated token IDs matched between
+Flash and split-KV, and all reported logits were finite. For the long
+prompts, Flash / split-KV prefill times were:
+
+| Model | Linear backend | ~4K prompt (ms) | ~8K prompt (ms) | Prompt token agreement |
+|---|---|---:|---:|---:|
+| Qwen2.5-0.5B / F32 | custom / cuBLAS | 1,720 / 1,770; 1,320 / 1,360 | 5,890 / 5,820; 5,080 / 5,000 | 12/12 per backend |
+| Qwen2.5-1.5B / F32 | custom / cuBLAS | 3,670 / 3,710; 2,000 / 2,050 | 10,140 / 9,920; 6,780 / 6,590 | 12/12 per backend |
+| Qwen2.5-3B / F32 | custom / cuBLAS | 6,790 / 6,850; 3,750 / 3,810 | 18,090 / 17,640; 12,220 / 11,780 | 12/12 per backend |
+| Qwen2.5-7B / INT8 | custom | 13,480 / 13,550 | 33,170 / 32,500 | 12/12 |
+| Qwen2.5-14B / INT8 | custom | 28,990 / 29,220 | 72,780 / 71,330 | 12/12 |
+
+These are one-run per-prompt timings, not the three-repeat context benchmark.
+The raw context and prompt logs are archived under
+[`benchmark-results/split-kv-decode-2026-12-03`](benchmark-results/split-kv-decode-2026-12-03).
+
+Reproduce the complete prompt A/B for the F32 models with:
+
+```bash
+cargo run --release -- --gpu 1 --model-dir models/Qwen2.5-3B-Instruct \
+  --weight-format f32 --max-tokens 16 --linear both \
+  --decode-attention baseline --prefill-attention flash-vs-split-kv
+```
+
+For 7B/14B use `--weight-format int8 --linear custom` and the matching model
+directory; for the FP16 context comparison add `--attention-format f16`.
+
+Reproduce a context A/B with:
+
+```bash
+cargo run --release -- --gpu 1 --model-dir models/Qwen2.5-3B-Instruct \
+  --weight-format f32 --max-tokens 1 --linear custom \
+  --benchmark-contexts 2047,2048,2049,4096,8192 --bench-prefill \
+  --bench-repeat 3 --prefill gemm \
+  --prefill-attention flash-vs-split-kv
+```
+
+Because decode and prefill share the online-softmax split helper, I also ran
+the full 12-prompt suite on Qwen2.5-0.5B with FP32 weights, custom linear,
+Flash prefill, and `--max-tokens 4`, once with `--decode-attention baseline`
+and once with `--decode-attention split-kv`. Generated text matched on all
+12 prompts, including the 1K/4K/8K cases that exercise multiple decode KV
+chunks. Raw runs are
+[`decode-helper-regression-baseline.log`](benchmark-results/split-kv-decode-2026-12-03/decode-helper-regression-baseline.log)
+and
+[`decode-helper-regression-split-kv.log`](benchmark-results/split-kv-decode-2026-12-03/decode-helper-regression-split-kv.log).

@@ -1,10 +1,10 @@
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
-use cudarc::nvrtc::{CompileOptions, Ptx, compile_ptx, compile_ptx_with_opts};
+use cudarc::nvrtc::{compile_ptx, compile_ptx_with_opts, CompileOptions, Ptx};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 const RMS_NORM_CUDA: &str = include_str!("RMSNorm.cu");
 const SWIGLU_CUDA: &str = include_str!("SWiGLU.cu");
@@ -12,6 +12,8 @@ const ATTENTION_CUDA: &str = include_str!("../layer/attention.cu");
 const VECTOR_CUDA: &str = include_str!("vector.cu");
 const ARGMAX_CUDA: &str = include_str!("argmax.cu");
 const THREADS: u32 = 256;
+const SPLIT_KV_PREFILL_CHUNK_SIZE: usize = 2048;
+const SPLIT_KV_PREFILL_QUERY_ROWS: usize = 256;
 
 fn load_kernel(
     context: &Arc<CudaContext>,
@@ -205,6 +207,10 @@ pub struct AttentionKernel {
     decode_split_kv_f16: CudaFunction,
     decode_split_kv_reduce_f32: CudaFunction,
     decode_split_kv_reduce_f16: CudaFunction,
+    prefill_split_kv_f32: CudaFunction,
+    prefill_split_kv_f16: CudaFunction,
+    prefill_split_kv_reduce_f32: CudaFunction,
+    prefill_split_kv_reduce_f16: CudaFunction,
     prefill_flash_f16: [CudaFunction; 7],
     prefill_flash_gqa_f16: CudaFunction,
     cast_f32_to_f16: CudaFunction,
@@ -222,6 +228,7 @@ pub enum PrefillAttentionBackend {
     Flash = 0,
     CutlassFmha = 1,
     FlashLegacy = 2,
+    SplitKv = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,6 +377,10 @@ impl AttentionKernel {
         let decode_split_kv_f16 = load("attention_decode_split_kv_f16")?;
         let decode_split_kv_reduce_f32 = load("attention_decode_split_kv_reduce_f32")?;
         let decode_split_kv_reduce_f16 = load("attention_decode_split_kv_reduce_f16")?;
+        let prefill_split_kv_f32 = load("attention_prefill_split_kv_f32")?;
+        let prefill_split_kv_f16 = load("attention_prefill_split_kv_f16")?;
+        let prefill_split_kv_reduce_f32 = load("attention_prefill_split_kv_reduce_f32")?;
+        let prefill_split_kv_reduce_f16 = load("attention_prefill_split_kv_reduce_f16")?;
         let prefill_flash_f16 = load_f16("attention_prefill_flash_f16")?
             .try_into()
             .map_err(|_| "Unexpected FP16 prefill kernel count")?;
@@ -430,6 +441,10 @@ impl AttentionKernel {
             decode_split_kv_f16,
             decode_split_kv_reduce_f32,
             decode_split_kv_reduce_f16,
+            prefill_split_kv_f32,
+            prefill_split_kv_f16,
+            prefill_split_kv_reduce_f32,
+            prefill_split_kv_reduce_f16,
             prefill_flash_f16,
             prefill_flash_gqa_f16,
             cast_f32_to_f16,
@@ -470,6 +485,7 @@ impl AttentionKernel {
         match self.prefill_backend.load(Ordering::Relaxed) {
             1 => PrefillAttentionBackend::CutlassFmha,
             2 => PrefillAttentionBackend::FlashLegacy,
+            3 => PrefillAttentionBackend::SplitKv,
             _ => PrefillAttentionBackend::Flash,
         }
     }
@@ -853,6 +869,108 @@ impl AttentionKernel {
         self.cast_output_f32(stream, &output_half)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn launch_prefill_split_kv<T: cudarc::driver::DeviceRepr>(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &CudaSlice<T>,
+        k_cache: &CudaSlice<T>,
+        v_cache: &CudaSlice<T>,
+        output: &mut CudaSlice<T>,
+        start_pos: usize,
+        batch: usize,
+        num_q_heads: usize,
+        kv_dim: usize,
+        head_dim: usize,
+        heads_per_kv: usize,
+        split_kernel: &CudaFunction,
+        reduce_kernel: &CudaFunction,
+        precision_name: &str,
+    ) -> Result<(), String> {
+        let total_seq_len = start_pos
+            .checked_add(batch)
+            .ok_or("Split-KV prefill sequence length overflow")?;
+        let num_splits = total_seq_len.div_ceil(SPLIT_KV_PREFILL_CHUNK_SIZE);
+        let partial_rows = SPLIT_KV_PREFILL_QUERY_ROWS;
+        let partial_output_len = num_splits
+            .checked_mul(partial_rows)
+            .and_then(|n| n.checked_mul(num_q_heads))
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or("Split-KV prefill partial output size overflow")?;
+        let partial_stats_len = num_splits
+            .checked_mul(partial_rows)
+            .and_then(|n| n.checked_mul(num_q_heads))
+            .and_then(|n| n.checked_mul(2))
+            .ok_or("Split-KV prefill partial statistics size overflow")?;
+        let mut partial_output = stream
+            .alloc_zeros::<f32>(partial_output_len)
+            .map_err(|e| format!("Allocating split-KV prefill partial output failed: {e}"))?;
+        let mut partial_stats = stream
+            .alloc_zeros::<f32>(partial_stats_len)
+            .map_err(|e| format!("Allocating split-KV prefill partial statistics failed: {e}"))?;
+        let (start_pos_i32, partial_rows_i32, nqh_i32, kv_i32, hd_i32, hpkv_i32, splits_i32) = (
+            checked_i32(start_pos, "Prefill start")?,
+            checked_i32(partial_rows, "Split-KV prefill query tile")?,
+            checked_i32(num_q_heads, "Attention query head count")?,
+            checked_i32(kv_dim, "Attention KV dimension")?,
+            checked_i32(head_dim, "Attention head dimension")?,
+            checked_i32(heads_per_kv, "Attention heads per KV head")?,
+            checked_i32(num_splits, "Split-KV prefill split count")?,
+        );
+        let splits_u32 =
+            u32::try_from(num_splits).map_err(|_| "Split-KV prefill grid exceeds CUDA range")?;
+        let shared_mem_bytes = Self::shared_bytes(256, head_dim)?;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        for query_row_start in (0..batch).step_by(partial_rows) {
+            let active_rows = (batch - query_row_start).min(partial_rows);
+            let query_row_start_i32 = checked_i32(query_row_start, "Prefill query row")?;
+            let mut launch = stream.launch_builder(split_kernel);
+            launch.arg(q);
+            launch.arg(k_cache);
+            launch.arg(v_cache);
+            launch.arg(&mut partial_output);
+            launch.arg(&mut partial_stats);
+            launch.arg(&start_pos_i32);
+            launch.arg(&query_row_start_i32);
+            launch.arg(&partial_rows_i32);
+            launch.arg(&nqh_i32);
+            launch.arg(&kv_i32);
+            launch.arg(&hd_i32);
+            launch.arg(&hpkv_i32);
+            launch.arg(&scale);
+            unsafe {
+                launch.launch(LaunchConfig {
+                    grid_dim: (active_rows as u32, num_q_heads as u32, splits_u32),
+                    block_dim: (THREADS, 1, 1),
+                    shared_mem_bytes,
+                })
+            }
+            .map_err(|e| format!("Launching split-KV {precision_name} prefill failed: {e}"))?;
+
+            let mut reduce = stream.launch_builder(reduce_kernel);
+            reduce.arg(&partial_output);
+            reduce.arg(&partial_stats);
+            reduce.arg(&mut *output);
+            reduce.arg(&query_row_start_i32);
+            reduce.arg(&splits_i32);
+            reduce.arg(&partial_rows_i32);
+            reduce.arg(&nqh_i32);
+            reduce.arg(&hd_i32);
+            unsafe {
+                reduce.launch(LaunchConfig {
+                    grid_dim: (active_rows as u32, num_q_heads as u32, 1),
+                    block_dim: (THREADS, 1, 1),
+                    shared_mem_bytes: 2 * std::mem::size_of::<f32>() as u32,
+                })
+            }
+            .map_err(|e| {
+                format!("Launching split-KV {precision_name} prefill merge failed: {e}")
+            })?;
+        }
+        Ok(())
+    }
+
     /// Tiled causal prefill attention. `q` is `[batch, q_heads*head_dim]`
     /// (already RoPE'd); caches already contain the prompt rows at
     /// `[start_pos, start_pos+batch)`. Returns `[batch, q_heads*head_dim]`.
@@ -904,13 +1022,31 @@ impl AttentionKernel {
         let kv_i32 = checked_i32(kv_dim, "Attention KV dimension")?;
         let head_i32 = checked_i32(head_dim, "Attention head dimension")?;
         let heads_per_kv = checked_i32(num_q_heads / num_kv_heads, "Attention heads per KV head")?;
-        let tile_size = Self::tile_size(head_dim)?;
-        let shared_mem_bytes = Self::shared_bytes(tile_size, head_dim)?;
-
         let mut output_dev = stream
             .alloc_zeros::<f32>(q_len)
             .map_err(|e| format!("Allocating prefill attention output failed: {e}"))?;
         let scale = 1.0f32 / (head_dim as f32).sqrt();
+        if self.prefill_backend() == PrefillAttentionBackend::SplitKv {
+            self.launch_prefill_split_kv(
+                stream,
+                q,
+                k_cache,
+                v_cache,
+                &mut output_dev,
+                start_pos,
+                batch,
+                num_q_heads,
+                kv_dim,
+                head_dim,
+                num_q_heads / num_kv_heads,
+                &self.prefill_split_kv_f32,
+                &self.prefill_split_kv_reduce_f32,
+                "FP32",
+            )?;
+            return Ok(output_dev);
+        }
+        let tile_size = Self::tile_size(head_dim)?;
+        let shared_mem_bytes = Self::shared_bytes(tile_size, head_dim)?;
         let mut launch = stream.launch_builder(self.prefill_function(tile_size));
         launch.arg(q);
         launch.arg(k_cache);
@@ -989,7 +1125,24 @@ impl AttentionKernel {
             checked_i32(num_q_heads / num_kv_heads, "Attention heads per KV head")?,
         );
         let backend = self.prefill_backend();
-        if backend == PrefillAttentionBackend::CutlassFmha {
+        if backend == PrefillAttentionBackend::SplitKv {
+            self.launch_prefill_split_kv(
+                stream,
+                &query,
+                k_cache,
+                v_cache,
+                &mut output_half,
+                start_pos,
+                batch,
+                num_q_heads,
+                kv_dim,
+                head_dim,
+                num_q_heads / num_kv_heads,
+                &self.prefill_split_kv_f16,
+                &self.prefill_split_kv_reduce_f16,
+                "FP16",
+            )?;
+        } else if backend == PrefillAttentionBackend::CutlassFmha {
             let n_kv_heads = checked_i32(num_kv_heads, "Attention KV heads")?;
             let mut output_accum = stream
                 .alloc_zeros::<f32>(q_len)

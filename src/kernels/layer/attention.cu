@@ -222,6 +222,8 @@ DEFINE_FLASH_PREFILL_F16(4)
 // The CTA writes an online-softmax numerator, denominator, and max; a second
 // kernel combines those partial results using the same stable softmax identity.
 constexpr int SPLIT_KV_CHUNK_SIZE = 1024;
+constexpr int SPLIT_KV_PREFILL_CHUNK_SIZE = 2048;
+constexpr int SPLIT_KV_PREFILL_QUERY_ROWS = 256;
 
 template <int TILE_SIZE, typename T>
 __device__ void attention_flash_one_query_split(
@@ -229,6 +231,10 @@ __device__ void attention_flash_one_query_split(
     const T* __restrict__ k_cache,
     const T* __restrict__ v_cache,
     int query_head,
+    int query_row,
+    int partial_row,
+    int partial_rows,
+    int partial_split,
     int num_query_heads,
     int kv_dim,
     int head_dim,
@@ -248,7 +254,7 @@ __device__ void attention_flash_one_query_split(
     const int warp = tid / WARP_SIZE;
     const int warps_per_block = blockDim.x / WARP_SIZE;
     const int kv_head = query_head / heads_per_kv;
-    const T* q_head = q + query_head * head_dim;
+    const T* q_head = q + (query_row * num_query_heads + query_head) * head_dim;
     float running_max = -1.0e30f;
     float running_sum = 0.0f;
     for (int d = tid; d < head_dim; d += blockDim.x) output_acc[d] = 0.0f;
@@ -305,13 +311,14 @@ __device__ void attention_flash_one_query_split(
         __syncthreads();
     }
 
-    const int split = chunk_start / SPLIT_KV_CHUNK_SIZE;
-    const int stats_offset = split * num_query_heads * 2 + query_head * 2;
+    const int partial_index = partial_split * partial_rows * num_query_heads
+        + partial_row * num_query_heads + query_head;
+    const int stats_offset = partial_index * 2;
     if (tid == 0) {
         partial_stats[stats_offset] = running_max;
         partial_stats[stats_offset + 1] = running_sum;
     }
-    const int output_offset = (split * num_query_heads + query_head) * head_dim;
+    const int output_offset = partial_index * head_dim;
     for (int d = tid; d < head_dim; d += blockDim.x)
         partial_output[output_offset + d] = output_acc[d];
 }
@@ -325,13 +332,98 @@ extern "C" __global__ void attention_decode_split_kv_##SUFFIX( \
     const int query_head = blockIdx.x; \
     const int chunk_start = blockIdx.y * SPLIT_KV_CHUNK_SIZE; \
     const int chunk_end = min(seq_len, chunk_start + SPLIT_KV_CHUNK_SIZE); \
-    attention_flash_one_query_split<256, T>(q, k_cache, v_cache, query_head, (int)gridDim.x, \
-        kv_dim, head_dim, heads_per_kv, scale, chunk_start, chunk_end, \
+    attention_flash_one_query_split<256, T>(q, k_cache, v_cache, query_head, 0, 0, 1, \
+        blockIdx.y, (int)gridDim.x, kv_dim, head_dim, heads_per_kv, scale, chunk_start, chunk_end, \
         partial_output, partial_stats, shared); \
 }
 
 DEFINE_SPLIT_KV(float, f32)
 DEFINE_SPLIT_KV(unsigned short, f16)
+
+#define DEFINE_SPLIT_KV_PREFILL(T, SUFFIX) \
+extern "C" __global__ void attention_prefill_split_kv_##SUFFIX( \
+    const T* q, const T* k_cache, const T* v_cache, float* partial_output, \
+    float* partial_stats, int start_pos, int query_row_start, int partial_rows, \
+    int num_q_heads, int kv_dim, int head_dim, int heads_per_kv, float scale) \
+{ \
+    extern __shared__ float shared[]; \
+    const int local_row = blockIdx.x; \
+    const int query_row = query_row_start + local_row; \
+    const int query_head = blockIdx.y; \
+    const int seq_len = start_pos + query_row + 1; \
+    const int chunk_start = blockIdx.z * SPLIT_KV_PREFILL_CHUNK_SIZE; \
+    const int chunk_end = min(seq_len, chunk_start + SPLIT_KV_PREFILL_CHUNK_SIZE); \
+    attention_flash_one_query_split<256, T>(q, k_cache, v_cache, query_head, \
+        query_row, local_row, partial_rows, blockIdx.z, num_q_heads, kv_dim, head_dim, \
+        heads_per_kv, scale, chunk_start, chunk_end, partial_output, partial_stats, shared); \
+}
+
+DEFINE_SPLIT_KV_PREFILL(float, f32)
+DEFINE_SPLIT_KV_PREFILL(unsigned short, f16)
+
+template <typename T>
+__device__ void attention_prefill_split_kv_reduce_body(
+    const float* __restrict__ partial_output,
+    const float* __restrict__ partial_stats,
+    T* __restrict__ output,
+    int query_row_start,
+    int num_splits,
+    int partial_rows,
+    int num_query_heads,
+    int head_dim,
+    float* merged)
+{
+    float& merged_max = merged[0];
+    float& merged_sum = merged[1];
+    const int local_row = blockIdx.x;
+    const int query_head = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int partial_index = local_row * num_query_heads + query_head;
+    if (tid == 0) {
+        float max_value = -1.0e30f;
+        for (int split = 0; split < num_splits; ++split) {
+            const int stats_offset = (split * partial_rows * num_query_heads + partial_index) * 2;
+            max_value = fmaxf(max_value, partial_stats[stats_offset]);
+        }
+        float sum = 0.0f;
+        for (int split = 0; split < num_splits; ++split) {
+            const int stats_offset = (split * partial_rows * num_query_heads + partial_index) * 2;
+            sum += expf(partial_stats[stats_offset] - max_value)
+                * partial_stats[stats_offset + 1];
+        }
+        merged_max = max_value;
+        merged_sum = sum;
+    }
+    __syncthreads();
+    const int query_row = query_row_start + local_row;
+    for (int dim = tid; dim < head_dim; dim += blockDim.x) {
+        float value = 0.0f;
+        for (int split = 0; split < num_splits; ++split) {
+            const int partial_index = split * partial_rows * num_query_heads
+                + local_row * num_query_heads + query_head;
+            const int stats_offset = partial_index * 2;
+            const int output_offset = partial_index * head_dim + dim;
+            value += expf(partial_stats[stats_offset] - merged_max)
+                * partial_output[output_offset];
+        }
+        output[(query_row * num_query_heads + query_head) * head_dim + dim]
+            = attention_from_float<T>(value / merged_sum);
+    }
+}
+
+#define DEFINE_SPLIT_KV_PREFILL_REDUCE(T, SUFFIX) \
+extern "C" __global__ void attention_prefill_split_kv_reduce_##SUFFIX( \
+    const float* partial_output, const float* partial_stats, T* output, \
+    int query_row_start, int num_splits, int partial_rows, \
+    int num_query_heads, int head_dim) \
+{ \
+    __shared__ float merged[2]; \
+    attention_prefill_split_kv_reduce_body<T>(partial_output, partial_stats, output, \
+        query_row_start, num_splits, partial_rows, num_query_heads, head_dim, merged); \
+}
+
+DEFINE_SPLIT_KV_PREFILL_REDUCE(float, f32)
+DEFINE_SPLIT_KV_PREFILL_REDUCE(unsigned short, f16)
 
 template <typename T>
 __device__ void attention_decode_split_kv_reduce_body(

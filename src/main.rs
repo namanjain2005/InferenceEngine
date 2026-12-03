@@ -10,8 +10,8 @@ use inference_engine::kernels::ops::{
 };
 use inference_engine::kernels::{LinearOp, WeightFormat};
 use inference_engine::model::{
-    DEFAULT_KV_CACHE_CAPACITY, F16KVCacheStrategy, KVCacheConfig, ModelBackend, Qwen2Model,
-    validate_qwen2_checkpoint,
+    validate_qwen2_checkpoint, F16KVCacheStrategy, KVCacheConfig, ModelBackend, Qwen2Model,
+    DEFAULT_KV_CACHE_CAPACITY,
 };
 use inference_engine::safetensors::SafeTensors;
 use std::path::PathBuf;
@@ -69,7 +69,8 @@ struct Args {
     /// Attention implementation: `flash` (V100 WMMA FlashAttention with
     /// --attention-format f16; FP32 keeps the one-query implementation),
     /// `flash-legacy` (one-query ablation), `cutlass-fmha` (alias `cutlass`),
-    /// `both` (FlashAttention vs CUTLASS FMHA), or `all` to include the ablation.
+    /// `split-kv` (K/V-split causal prefill), `flash-vs-split-kv` (A/B),
+    /// `both` (FlashAttention vs CUTLASS FMHA), or `all` for every path.
     #[arg(long, default_value = "flash")]
     prefill_attention: String,
 
@@ -167,6 +168,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prefill_attention_modes = match args.prefill_attention.to_lowercase().as_str() {
         "flash" => vec![PrefillAttentionBackend::Flash],
         "flash-legacy" => vec![PrefillAttentionBackend::FlashLegacy],
+        "split-kv" | "splitkv" => vec![PrefillAttentionBackend::SplitKv],
+        "flash-vs-split-kv" | "both-split-kv" => vec![
+            PrefillAttentionBackend::Flash,
+            PrefillAttentionBackend::SplitKv,
+        ],
         "cutlass-fmha" | "cutlass" | "fmha" => {
             vec![PrefillAttentionBackend::CutlassFmha]
         }
@@ -178,10 +184,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             PrefillAttentionBackend::Flash,
             PrefillAttentionBackend::FlashLegacy,
             PrefillAttentionBackend::CutlassFmha,
+            PrefillAttentionBackend::SplitKv,
         ],
         other => {
             return Err(format!(
-                "Unknown --prefill-attention '{other}': expected flash, flash-legacy, cutlass-fmha, both, or all"
+                "Unknown --prefill-attention '{other}': expected flash, flash-legacy, split-kv, flash-vs-split-kv, cutlass-fmha, both, or all"
             )
             .into());
         }
@@ -264,6 +271,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 PrefillAttentionBackend::Flash => "One-query online-softmax FP32",
                 PrefillAttentionBackend::CutlassFmha => "CUTLASS FMHA",
                 PrefillAttentionBackend::FlashLegacy => "Legacy one-query attention",
+                PrefillAttentionBackend::SplitKv => "Split-KV causal prefill",
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -1293,9 +1301,9 @@ fn print_attention_ab_comparison(results: &[(PrefillAttentionBackend, Vec<Prompt
     else {
         return;
     };
-    println!("\n[FP16 attention comparison] CUDA FlashAttention is the reference");
+    println!("\n[Prefill attention comparison] CUDA FlashAttention is the reference");
     println!(
-        "| Linear backend | Compared path | Flash prefill | Other prefill | Flash/other | Max logit diff | Token agreement |"
+        "| Linear backend | Compared path | Flash prefill | Other prefill | Flash/other | Max logit diff | Non-finite logits | Token agreement |"
     );
     println!("|---|---|---:|---:|---:|---:|---|");
     for (backend, other_runs) in results {
@@ -1306,6 +1314,7 @@ fn print_attention_ab_comparison(results: &[(PrefillAttentionBackend, Vec<Prompt
             PrefillAttentionBackend::Flash => "FlashAttention",
             PrefillAttentionBackend::CutlassFmha => "CUTLASS FMHA",
             PrefillAttentionBackend::FlashLegacy => "Legacy one-query",
+            PrefillAttentionBackend::SplitKv => "Split-KV FlashAttention",
         };
         for flash_run in flash {
             let Some(other_run) = other_runs.iter().find(|run| run.name == flash_run.name) else {
@@ -1313,6 +1322,8 @@ fn print_attention_ab_comparison(results: &[(PrefillAttentionBackend, Vec<Prompt
             };
             let ratio = flash_run.prefill_time.as_secs_f64()
                 / other_run.prefill_time.as_secs_f64().max(1e-9);
+            let (logit_diff, non_finite_flash, non_finite_other) =
+                summarize_logits(&flash_run.prefill_logits, &other_run.prefill_logits);
             let agreement = if flash_run.tokens == other_run.tokens {
                 format!(
                     "identical ({}/{})",
@@ -1329,13 +1340,15 @@ fn print_attention_ab_comparison(results: &[(PrefillAttentionBackend, Vec<Prompt
                 format!("diverge at token {first_difference}")
             };
             println!(
-                "| {} | {} | {:.2?} | {:.2?} | {:.2}x | {:.3e} | {} |",
+                "| {} | {} | {:.2?} | {:.2?} | {:.2}x | {:.3e} | {}/{} | {} |",
                 flash_run.name,
                 backend_name,
                 flash_run.prefill_time,
                 other_run.prefill_time,
                 ratio,
-                max_abs_diff(&flash_run.prefill_logits, &other_run.prefill_logits),
+                logit_diff,
+                non_finite_flash,
+                non_finite_other,
                 agreement,
             );
         }
