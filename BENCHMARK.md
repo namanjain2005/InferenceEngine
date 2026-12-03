@@ -3,8 +3,8 @@
 Current, reproducible benchmark results for the inference engine. This file keeps
 the **current prefill attention setup** and direct comparisons that matter for it.
 Older milestones, ablations, and historical runs remain in
-[`HISTORY_BENCHMARK.md`](HISTORY_BENCHMARK.md) and the archived logs under
-[`benchmark-results/`](benchmark-results/).
+[`HISTORY_BENCHMARK.md`](HISTORY_BENCHMARK.md) and the
+[InferenceEngineLogs benchmark archive](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/).
 
 ## Current scope
 
@@ -330,4 +330,4 @@ Use `--prefill-attention v2-vs-cutlass` for the direct CUTLASS comparison.
 The backend is opt-in and the existing `flash` path remains the default; the
 measured crossover on these shapes is between 2K and 4K, and FlashV2 is the
 faster choice at 4K–8K. Raw logs are in
-[`benchmark-results/flash-v2-prefill-2026-12-03`](benchmark-results/flash-v2-prefill-2026-12-03).
+[`benchmark-results/flash-v2-prefill-2026-12-03`](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/flash-v2-prefill-2026-12-03).

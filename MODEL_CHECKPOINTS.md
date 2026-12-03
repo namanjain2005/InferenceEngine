@@ -62,5 +62,5 @@ cargo run --release -- --gpu 1 --model-dir /home/23uec572/Naman_jain/InferenceEn
 `BASE_PROMPTS.txt` is the source of the 12 cases. Split-KV baseline/auto
 comparisons on all four checkpoints are documented in [`BENCHMARK.md`](BENCHMARK.md).
 Full captured outputs and per-prompt timings from earlier precision runs are archived in
-[`benchmark-results/precision-2026-10-20/`](benchmark-results/precision-2026-10-20/)
+[`benchmark-results/precision-2026-10-20/`](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/precision-2026-10-20/)
 and summarized in [`HISTORY_BENCHMARK.md`](HISTORY_BENCHMARK.md).

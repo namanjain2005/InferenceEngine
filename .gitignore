@@ -12,3 +12,6 @@ inference.nsys-rep
 inference.sqlite
 perf.data
 perf.data.old
+
+# Benchmark artifacts live in the separate InferenceEngineLogs repository
+/benchmark-results/

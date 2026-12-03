@@ -30,8 +30,9 @@ commit: most commits predate a stable per-prompt harness, and
 replaying arbitrary old revisions would mix changes in prompts, kernels,
 checkpoints, compiler output, and measurement methods. Per-case historic
 comparisons that can be reproduced from checked-in evidence are kept in this
-file and archived `benchmark-results/` logs; `BENCHMARK.md` focuses on the
-current setup.
+file and raw logs archived in
+[InferenceEngineLogs](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/);
+`BENCHMARK.md` focuses on the current setup.
 
 ## Current full-suite run
 
@@ -193,7 +194,7 @@ prompt; GPU load was not controlled between cases. All 11 completed
 combinations produced identical custom/cuBLAS token IDs for every prompt, and
 zero non-finite logits. Per-prompt prefill/decode timings, token counts, logit
 differences, and full captured outputs are in
-[`per_prompt_results.csv`](benchmark-results/precision-2026-10-20/per_prompt_results.csv)
+[`per_prompt_results.csv`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/precision-2026-10-20/per_prompt_results.csv)
 and the adjacent raw `.log` files.
 
 Reproduction (substitute `f32`, `fp16`, or `int8` where supported):
@@ -281,7 +282,7 @@ this machine, not a general speed ranking.
 
 ## Same-precision cross-model comparison: FP16
 
-**Precision/configuration audit:** all four checkpoint logs report `--weight-format fp16`, use GPU 1, `--max-tokens 16`, `--linear both`, and run all nine prompts. The saved commands match exactly apart from the model directory. No rerun was needed to make precision parity consistent. GPU load was not controlled between these single-pass runs, so timing differences are observations rather than isolated scaling claims. The original raw logs and every prompt row are preserved in [`fp16_comparison.csv`](benchmark-results/precision-2026-10-20/fp16_comparison.csv).
+**Precision/configuration audit:** all four checkpoint logs report `--weight-format fp16`, use GPU 1, `--max-tokens 16`, `--linear both`, and run all nine prompts. The saved commands match exactly apart from the model directory. No rerun was needed to make precision parity consistent. GPU load was not controlled between these single-pass runs, so timing differences are observations rather than isolated scaling claims. The original raw logs and every prompt row are preserved in [`fp16_comparison.csv`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/precision-2026-10-20/fp16_comparison.csv).
 
 Reproduction for each model (replace the model directory):
 
@@ -387,11 +388,11 @@ sizes. Every request's generated token IDs exactly matched a fresh single-
 request run on the same backend; the program exits with an error on a
 mismatch. Every standalone custom/cuBLAS prompt comparison was token-identical
 with zero non-finite logits. The prompt-level single-run timings are in
-[`full_prompt_results.csv`](benchmark-results/request-batching-2026-10-20/full_prompt_results.csv).
+[`full_prompt_results.csv`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/request-batching-2026-10-20/full_prompt_results.csv).
 The complete, machine-readable group timings and request-level timings are in
-[`batch_case_results.csv`](benchmark-results/request-batching-2026-10-20/batch_case_results.csv)
+[`batch_case_results.csv`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/request-batching-2026-10-20/batch_case_results.csv)
 and
-[`per_request_results.csv`](benchmark-results/request-batching-2026-10-20/per_request_results.csv).
+[`per_request_results.csv`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/request-batching-2026-10-20/per_request_results.csv).
 The four `.log` files alongside those CSVs retain command output, generated
 text, correctness checks, and all nine prompt timings for each model.
 
@@ -479,10 +480,10 @@ The batch records compare every batched output against a fresh single-request
 reference on the same backend. Each model log has 9 standalone prompt timing
 comparisons and all 64 request-level timing rows, including input length,
 prefill time, batch decode time, output length, and exact-match status. Logs:
-[`1.5B.log`](benchmark-results/kv-cache-strategy-2026-10-20/1.5B.log),
-[`3B.log`](benchmark-results/kv-cache-strategy-2026-10-20/3B.log),
-[`7B.log`](benchmark-results/kv-cache-strategy-2026-10-20/7B.log), and
-[`14B.log`](benchmark-results/kv-cache-strategy-2026-10-20/14B.log).
+[`1.5B.log`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/kv-cache-strategy-2026-10-20/1.5B.log),
+[`3B.log`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/kv-cache-strategy-2026-10-20/3B.log),
+[`7B.log`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/kv-cache-strategy-2026-10-20/7B.log), and
+[`14B.log`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/kv-cache-strategy-2026-10-20/14B.log).
 
 ## FlashAttention: tiled online softmax (2026-10-21)
 
@@ -495,11 +496,11 @@ is the only runtime attention path. This follows the tiled online-softmax
 formulation in the [FlashAttention paper](https://arxiv.org/abs/2205.14135).
 
 The full per-prompt comparison against the checked-in pre-Flash logs is in
-[`per_prompt_comparison.md`](benchmark-results/flash-attention-2026-10-21/per_prompt_comparison.md)
+[`per_prompt_comparison.md`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/flash-attention-2026-10-21/per_prompt_comparison.md)
 and machine-readable form in
-[`per_prompt_comparison.csv`](benchmark-results/flash-attention-2026-10-21/per_prompt_comparison.csv).
+[`per_prompt_comparison.csv`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/flash-attention-2026-10-21/per_prompt_comparison.csv).
 The comparison script is
-[`compare.py`](benchmark-results/flash-attention-2026-10-21/compare.py). It
+[`compare.py`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/flash-attention-2026-10-21/compare.py). It
 joins each prompt/backend result with its prior log and checks that input token
 counts match. The table contains all 9 prompts, both projection backends, and
 the four available checkpoints: Qwen2.5-1.5B, 3B, 7B, and 14B. The 0.5B fixture
@@ -511,7 +512,7 @@ full-suite runs used GPU 4 for all four checkpoints; earlier 1.5B, 3B, and 7B
 logs used GPU 1, and 14B used GPU 4. Each run used
 `--max-tokens 16 --linear both --weight-format fp16`, default GEMM prefill,
 and one timing pass per prompt, matching the previous logs in
-[`benchmark-results/kv-cache-facade-2026-10-20/`](benchmark-results/kv-cache-facade-2026-10-20/).
+[`benchmark-results/kv-cache-facade-2026-10-20/`](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/kv-cache-facade-2026-10-20/).
 This is a historical comparison across runs, not a simultaneous baseline
 execution. GPU load and clocks were not controlled, so small timing changes
 are within the limits of single-pass measurements.
@@ -532,14 +533,14 @@ Per-prompt correctness: all 72 output-text comparisons (4 models × 9 prompts ×
 2 backends) matched the prior logs. In each current run, custom and cuBLAS
 generated the same tokens on all 9 prompts, and every prompt reported zero
 non-finite logits. Raw current outputs and timings are in
-[`benchmark-results/flash-attention-2026-10-21/`](benchmark-results/flash-attention-2026-10-21/).
+[`benchmark-results/flash-attention-2026-10-21/`](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/flash-attention-2026-10-21/).
 
 Tile-boundary case: the 1.5B FP16 cuBLAS run on GPU 4 used 237 repetitions of `test `,
 which tokenized to 257 prompt tokens. This crosses the selected 256-key tile
 boundary during prefill; the following decode query attended to 258 positions.
 It completed successfully: 257-token prefill 33.42 ms, two generated tokens,
 and 9.72 ms decode. The log is
-[`tile-boundary-257tokens.log`](benchmark-results/flash-attention-2026-10-21/tile-boundary-257tokens.log).
+[`tile-boundary-257tokens.log`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/flash-attention-2026-10-21/tile-boundary-257tokens.log).
 
 Validation: `cargo test --all-targets` passed (2 library tests; binary and
 example targets passed with 0 tests). The full nine-prompt GPU suite passed on
@@ -570,7 +571,7 @@ The full nine-prompt FP16 suite passed on custom and cuBLAS for 1.5B, 3B, and
 between backends and zero non-finite logits. The 14B attempt on GPU 1 failed
 during weight upload with CUDA out of memory while shared GPU memory was
 constrained; retrying on GPU 4 completed. Full output and per-prompt timings
-are archived in [`benchmark-results/kv-cache-facade-2026-10-20/`](benchmark-results/kv-cache-facade-2026-10-20/).
+are archived in [`benchmark-results/kv-cache-facade-2026-10-20/`](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/kv-cache-facade-2026-10-20/).
 The facade also passed all 64 static request records for the 1.5B model on
 custom and cuBLAS across batch sizes 1, 2, 5, and 8; every record matched its
 single-request reference.
@@ -596,9 +597,9 @@ as noisy observations, especially for the shorter contexts.
 The complete 24-row table preserves the per-case prefill/decode time, output
 comparison, and separate backend status, including the 14B cuBLAS and 8K cases
 not reached after the suite stopped at 4K:
-[`long_context_comparison.md`](benchmark-results/flash-attention-long-context-2026-10-21/long_context_comparison.md).
+[`long_context_comparison.md`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/flash-attention-long-context-2026-10-21/long_context_comparison.md).
 The CSV is
-[`long_context_comparison.csv`](benchmark-results/flash-attention-long-context-2026-10-21/long_context_comparison.csv);
+[`long_context_comparison.csv`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/flash-attention-long-context-2026-10-21/long_context_comparison.csv);
 `compare.py` rebuilds both reports from the captured old/new logs. The logs
 also retain per-prompt output, timing, and failure details.
 
@@ -632,7 +633,7 @@ existing FP32 model interface.
 
 The A/B test runs both attention paths on the same prompt/model/linear backend
 with FP16 attention and cache. Full per-prompt values are archived in
-[`per_prompt_ab.csv`](benchmark-results/cutlass-prefill-2026-10-21/per_prompt_ab.csv)
+[`per_prompt_ab.csv`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/cutlass-prefill-2026-10-21/per_prompt_ab.csv)
 with raw logs in the adjacent directory. For the exact 1K/4K/8K tests, timing
 is the median of three synchronized full-model batched prefill runs after one
 untimed warmup. All nine completed exact-context cases on 1.5B, 3B, and 7B
@@ -659,7 +660,7 @@ Hardware was GPU 0, shared Tesla V100-SXM2-32GB, CUDA 12.4 / driver
 speedup with context length is observed for full prefill and does not by itself
 classify either attention kernel as memory-bound. Nsight Compute profiling was
 attempted, but the driver returned `ERR_NVGPUCTRPERM` before profiling any
-kernels ([log](benchmark-results/cutlass-prefill-2026-10-21/ncu-flash-1k.log)).
+kernels ([log](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/cutlass-prefill-2026-10-21/ncu-flash-1k.log)).
 See
 [`BENCHMARK.md`](BENCHMARK.md) for the exact per-case values, commands, and
 limitations.
@@ -717,11 +718,11 @@ CUTLASS FMHA was faster in the same runs. GPU 3 was shared; absolute timings
 are directional. The input lengths beyond 2,048 exercised KV-cache growth.
 The per-case log and exact command are in
 [`BENCHMARK.md`](BENCHMARK.md) and
-[`benchmark-results/flashattention-gqa-2026-10-24/contexts-1k-4k-8k-1.5B-q4-final-gpu3.log`](benchmark-results/flashattention-gqa-2026-10-24/contexts-1k-4k-8k-1.5B-q4-final-gpu3.log).
+[`benchmark-results/flashattention-gqa-2026-10-24/contexts-1k-4k-8k-1.5B-q4-final-gpu3.log`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/flashattention-gqa-2026-10-24/contexts-1k-4k-8k-1.5B-q4-final-gpu3.log).
 A targeted 33-token case crossed the 32-key boundary and ended with one query
 in the four-position tile; FlashAttention, legacy, and CUTLASS generated the
 same token. Its log is
-[`smoke-33tokens-q4-gpu3.log`](benchmark-results/flashattention-gqa-2026-10-24/smoke-33tokens-q4-gpu3.log).
+[`smoke-33tokens-q4-gpu3.log`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/flashattention-gqa-2026-10-24/smoke-33tokens-q4-gpu3.log).
 
 Every prompt in `BASE_PROMPTS.txt` ran on all three attention paths. All 12
 prompts completed with identical generated token IDs for each completed
@@ -864,7 +865,7 @@ in [`BENCHMARK.md`](BENCHMARK.md).
 | `BASE_PROMPTS.txt`, auto dispatch | Passed all 12 prompts on custom and cuBLAS; 24/24 decoded outputs matched baseline. |
 
 Raw logs are in
-[`benchmark-results/split-kv-decode-2026-12-03/`](benchmark-results/split-kv-decode-2026-12-03/).
+[`benchmark-results/split-kv-decode-2026-12-03/`](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/split-kv-decode-2026-12-03/).
 Commands and the detailed per-prompt table are in
 [`BENCHMARK.md`](BENCHMARK.md). At this initial run, larger-model thresholds
 were unmeasured; later checkpoint results are documented below. Do not
@@ -908,7 +909,7 @@ upload period before each policy run. GPU 1 was used serially for all models
 to avoid cross-run inference contention; other host GPUs were shared. Per-
 prompt timings, generation counts, speed ratios, and baseline/auto text
 comparisons are in
-[`benchmark-results/split-kv-decode-2026-12-03/other-model-per-prompt.csv`](benchmark-results/split-kv-decode-2026-12-03/other-model-per-prompt.csv).
+[`benchmark-results/split-kv-decode-2026-12-03/other-model-per-prompt.csv`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/split-kv-decode-2026-12-03/other-model-per-prompt.csv).
 Raw logs include full output, custom/cuBLAS token comparisons, and finite-logit
 checks. The detailed shape-specific kernel table and reproduction commands
 are in [`BENCHMARK.md`](BENCHMARK.md).
@@ -945,7 +946,7 @@ from baseline. All four baseline/auto generated outputs matched per model.
 This confirms decode-attention dispatch leaves the prefill path unchanged;
 the long-context improvements apply to decode. Detailed per-context prefill
 and decode timings are in
-[`benchmark-results/split-kv-decode-2026-12-03/prefill-context-comparison.csv`](benchmark-results/split-kv-decode-2026-12-03/prefill-context-comparison.csv).
+[`benchmark-results/split-kv-decode-2026-12-03/prefill-context-comparison.csv`](https://github.com/namanjain2005/inferengeEngineLogs/blob/main/benchmark-results/split-kv-decode-2026-12-03/prefill-context-comparison.csv).
 All eight raw baseline/auto context logs are in the same result directory and
 use the prefix `prefill-contexts-qwen2.5-`.
 
@@ -974,7 +975,7 @@ crossover. The generic FP16 split path regressed significantly. The backend
 therefore stays opt-in and no automatic prefill threshold was introduced.
 The detailed context table, long-prompt timings, setup, commands, and raw logs
 are documented in [`BENCHMARK.md`](BENCHMARK.md) and
-[`benchmark-results/split-kv-decode-2026-12-03`](benchmark-results/split-kv-decode-2026-12-03).
+[`benchmark-results/split-kv-decode-2026-12-03`](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/split-kv-decode-2026-12-03).
 
 ## Query-tiled FlashAttention-2 prefill (working tree against `c6f94e6`)
 
@@ -1160,7 +1161,7 @@ Long-prompt prefill timings from those runs (Flash / FlashV2):
 
 Full per-prompt timings for every model are in [`BENCHMARK.md`](BENCHMARK.md).
 The raw prompt and context logs are in
-[`benchmark-results/flash-v2-prefill-2026-12-03`](benchmark-results/flash-v2-prefill-2026-12-03).
+[`benchmark-results/flash-v2-prefill-2026-12-03`](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/flash-v2-prefill-2026-12-03).
 
 ### Edge checks and validation
 

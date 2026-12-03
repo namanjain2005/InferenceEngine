@@ -48,7 +48,7 @@ For repository workflow, validation expectations, and benchmark reporting rules,
 | `build.rs` | Compiles CUTLASS FMHA to SM70 PTX with a small GQA overlay. |
 | `examples/` | Focused microbenchmarks and correctness checks. |
 | `BASE_PROMPTS.txt` | Built-in prompt suite used by end-to-end runs. |
-| `benchmark-results/` | Archived raw logs and summaries. |
+| Benchmark archive | [Raw logs and summaries in InferenceEngineLogs](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/). |
 
 ## Model and checkpoint support
 
