@@ -218,6 +218,177 @@ DEFINE_FLASH_PREFILL_F16(16)
 DEFINE_FLASH_PREFILL_F16(8)
 DEFINE_FLASH_PREFILL_F16(4)
 
+// Split-KV decode: each CTA owns one query head and a bounded sequence chunk.
+// The CTA writes an online-softmax numerator, denominator, and max; a second
+// kernel combines those partial results using the same stable softmax identity.
+constexpr int SPLIT_KV_CHUNK_SIZE = 1024;
+
+template <int TILE_SIZE, typename T>
+__device__ void attention_flash_one_query_split(
+    const T* __restrict__ q,
+    const T* __restrict__ k_cache,
+    const T* __restrict__ v_cache,
+    int query_head,
+    int num_query_heads,
+    int kv_dim,
+    int head_dim,
+    int heads_per_kv,
+    float scale,
+    int chunk_start,
+    int chunk_end,
+    float* __restrict__ partial_output,
+    float* __restrict__ partial_stats,
+    float* shared)
+{
+    float* scores = shared;
+    float* reduction = scores + TILE_SIZE;
+    float* output_acc = reduction + 1;
+    const int tid = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+    const int kv_head = query_head / heads_per_kv;
+    const T* q_head = q + query_head * head_dim;
+    float running_max = -1.0e30f;
+    float running_sum = 0.0f;
+    for (int d = tid; d < head_dim; d += blockDim.x) output_acc[d] = 0.0f;
+    __syncthreads();
+
+    for (int tile_start = chunk_start; tile_start < chunk_end; tile_start += TILE_SIZE) {
+        const int tile_len = min(TILE_SIZE, chunk_end - tile_start);
+        for (int j = warp; j < tile_len; j += warps_per_block) {
+            float dot = 0.0f;
+            const T* k_row = k_cache + (tile_start + j) * kv_dim + kv_head * head_dim;
+            for (int d = lane; d < head_dim; d += WARP_SIZE)
+                dot = fmaf(attention_to_float(q_head[d]), attention_to_float(k_row[d]), dot);
+            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
+                dot += __shfl_down_sync(0xffffffff, dot, offset);
+            if (lane == 0) scores[j] = dot * scale;
+        }
+        __syncthreads();
+        if (tid < WARP_SIZE) {
+            float local_max = -1.0e30f;
+            for (int j = tid; j < tile_len; j += WARP_SIZE)
+                local_max = fmaxf(local_max, scores[j]);
+            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
+                local_max = fmaxf(local_max, __shfl_down_sync(0xffffffff, local_max, offset));
+            if (tid == 0) reduction[0] = local_max;
+        }
+        __syncthreads();
+        const float tile_max = reduction[0];
+        __syncthreads();
+        for (int j = tid; j < tile_len; j += blockDim.x)
+            scores[j] = expf(scores[j] - tile_max);
+        __syncthreads();
+        if (tid < WARP_SIZE) {
+            float local_sum = 0.0f;
+            for (int j = tid; j < tile_len; j += WARP_SIZE) local_sum += scores[j];
+            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
+                local_sum += __shfl_down_sync(0xffffffff, local_sum, offset);
+            if (tid == 0) reduction[0] = local_sum;
+        }
+        __syncthreads();
+        const float tile_sum = reduction[0];
+        const float next_max = fmaxf(running_max, tile_max);
+        const float old_scale = expf(running_max - next_max);
+        const float tile_scale = expf(tile_max - next_max);
+        const float next_sum = old_scale * running_sum + tile_scale * tile_sum;
+        for (int d = tid; d < head_dim; d += blockDim.x) {
+            float acc = old_scale * output_acc[d];
+            for (int j = 0; j < tile_len; ++j)
+                acc = fmaf(tile_scale * scores[j],
+                    attention_to_float(v_cache[(tile_start + j) * kv_dim + kv_head * head_dim + d]), acc);
+            output_acc[d] = acc;
+        }
+        running_max = next_max;
+        running_sum = next_sum;
+        __syncthreads();
+    }
+
+    const int split = chunk_start / SPLIT_KV_CHUNK_SIZE;
+    const int stats_offset = split * num_query_heads * 2 + query_head * 2;
+    if (tid == 0) {
+        partial_stats[stats_offset] = running_max;
+        partial_stats[stats_offset + 1] = running_sum;
+    }
+    const int output_offset = (split * num_query_heads + query_head) * head_dim;
+    for (int d = tid; d < head_dim; d += blockDim.x)
+        partial_output[output_offset + d] = output_acc[d];
+}
+
+#define DEFINE_SPLIT_KV(T, SUFFIX) \
+extern "C" __global__ void attention_decode_split_kv_##SUFFIX( \
+    const T* q, const T* k_cache, const T* v_cache, float* partial_output, \
+    float* partial_stats, int seq_len, int kv_dim, int head_dim, int heads_per_kv, float scale) \
+{ \
+    extern __shared__ float shared[]; \
+    const int query_head = blockIdx.x; \
+    const int chunk_start = blockIdx.y * SPLIT_KV_CHUNK_SIZE; \
+    const int chunk_end = min(seq_len, chunk_start + SPLIT_KV_CHUNK_SIZE); \
+    attention_flash_one_query_split<256, T>(q, k_cache, v_cache, query_head, (int)gridDim.x, \
+        kv_dim, head_dim, heads_per_kv, scale, chunk_start, chunk_end, \
+        partial_output, partial_stats, shared); \
+}
+
+DEFINE_SPLIT_KV(float, f32)
+DEFINE_SPLIT_KV(unsigned short, f16)
+
+template <typename T>
+__device__ void attention_decode_split_kv_reduce_body(
+    const float* __restrict__ partial_output,
+    const float* __restrict__ partial_stats,
+    T* __restrict__ output,
+    int num_splits,
+    int num_query_heads,
+    int head_dim,
+    float* merged)
+{
+    float& merged_max = merged[0];
+    float& merged_sum = merged[1];
+    const int query_head = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        float max_value = -1.0e30f;
+        for (int split = 0; split < num_splits; ++split)
+            max_value = fmaxf(max_value, partial_stats[(split * num_query_heads + query_head) * 2]);
+        float sum = 0.0f;
+        for (int split = 0; split < num_splits; ++split) {
+            const int offset = (split * num_query_heads + query_head) * 2;
+            sum += expf(partial_stats[offset] - max_value) * partial_stats[offset + 1];
+        }
+        merged_max = max_value;
+        merged_sum = sum;
+    }
+    __syncthreads();
+    for (int dim = tid; dim < head_dim; dim += blockDim.x) {
+        float value = 0.0f;
+        for (int split = 0; split < num_splits; ++split) {
+            const int stats_offset = (split * num_query_heads + query_head) * 2;
+            const int output_offset = (split * num_query_heads + query_head) * head_dim + dim;
+            value += expf(partial_stats[stats_offset] - merged_max) * partial_output[output_offset];
+        }
+        output[query_head * head_dim + dim] = attention_from_float<T>(value / merged_sum);
+    }
+}
+
+extern "C" __global__ void attention_decode_split_kv_reduce_f32(
+    const float* partial_output, const float* partial_stats, float* output,
+    int num_splits, int num_query_heads, int head_dim)
+{
+    __shared__ float merged[2];
+    attention_decode_split_kv_reduce_body<float>(partial_output, partial_stats, output,
+        num_splits, num_query_heads, head_dim, merged);
+}
+
+extern "C" __global__ void attention_decode_split_kv_reduce_f16(
+    const float* partial_output, const float* partial_stats, unsigned short* output,
+    int num_splits, int num_query_heads, int head_dim)
+{
+    __shared__ float merged[2];
+    attention_decode_split_kv_reduce_body<unsigned short>(partial_output, partial_stats, output,
+        num_splits, num_query_heads, head_dim, merged);
+}
+
 // V100-compatible, Tensor Core FlashAttention-style prefill. A CTA owns four
 // query positions for every query head sharing one KV head. It stages one
 // 32-key K/V tile, reuses it across those query rows/heads, computes QK and PV

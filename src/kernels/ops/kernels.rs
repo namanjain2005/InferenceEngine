@@ -201,6 +201,10 @@ pub struct AttentionKernel {
     prefill_flash_8: CudaFunction,
     prefill_flash_4: CudaFunction,
     decode_flash_f16: [CudaFunction; 7],
+    decode_split_kv_f32: CudaFunction,
+    decode_split_kv_f16: CudaFunction,
+    decode_split_kv_reduce_f32: CudaFunction,
+    decode_split_kv_reduce_f16: CudaFunction,
     prefill_flash_f16: [CudaFunction; 7],
     prefill_flash_gqa_f16: CudaFunction,
     cast_f32_to_f16: CudaFunction,
@@ -209,6 +213,7 @@ pub struct AttentionKernel {
     cutlass_prefill_f16: CudaFunction,
     cutlass_shared_bytes: u32,
     prefill_backend: AtomicU8,
+    decode_backend: AtomicU8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +222,14 @@ pub enum PrefillAttentionBackend {
     Flash = 0,
     CutlassFmha = 1,
     FlashLegacy = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DecodeAttentionBackend {
+    Auto = 0,
+    Baseline = 1,
+    SplitKv = 2,
 }
 
 pub struct ArgmaxKernel {
@@ -353,6 +366,10 @@ impl AttentionKernel {
         let decode_flash_f16 = load_f16("attention_decode_flash_f16")?
             .try_into()
             .map_err(|_| "Unexpected FP16 decode kernel count")?;
+        let decode_split_kv_f32 = load("attention_decode_split_kv_f32")?;
+        let decode_split_kv_f16 = load("attention_decode_split_kv_f16")?;
+        let decode_split_kv_reduce_f32 = load("attention_decode_split_kv_reduce_f32")?;
+        let decode_split_kv_reduce_f16 = load("attention_decode_split_kv_reduce_f16")?;
         let prefill_flash_f16 = load_f16("attention_prefill_flash_f16")?
             .try_into()
             .map_err(|_| "Unexpected FP16 prefill kernel count")?;
@@ -409,6 +426,10 @@ impl AttentionKernel {
             prefill_flash_8,
             prefill_flash_4,
             decode_flash_f16,
+            decode_split_kv_f32,
+            decode_split_kv_f16,
+            decode_split_kv_reduce_f32,
+            decode_split_kv_reduce_f16,
             prefill_flash_f16,
             prefill_flash_gqa_f16,
             cast_f32_to_f16,
@@ -417,11 +438,32 @@ impl AttentionKernel {
             cutlass_prefill_f16,
             cutlass_shared_bytes,
             prefill_backend: AtomicU8::new(PrefillAttentionBackend::Flash as u8),
+            decode_backend: AtomicU8::new(DecodeAttentionBackend::Auto as u8),
         })
     }
 
     pub fn set_prefill_backend(&self, backend: PrefillAttentionBackend) {
         self.prefill_backend.store(backend as u8, Ordering::Relaxed);
+    }
+
+    pub fn set_decode_backend(&self, backend: DecodeAttentionBackend) {
+        self.decode_backend.store(backend as u8, Ordering::Relaxed);
+    }
+
+    pub fn decode_backend(&self) -> DecodeAttentionBackend {
+        match self.decode_backend.load(Ordering::Relaxed) {
+            1 => DecodeAttentionBackend::Baseline,
+            2 => DecodeAttentionBackend::SplitKv,
+            _ => DecodeAttentionBackend::Auto,
+        }
+    }
+
+    fn use_split_kv(&self, seq_len: usize) -> bool {
+        match self.decode_backend() {
+            DecodeAttentionBackend::Baseline => false,
+            DecodeAttentionBackend::SplitKv => true,
+            DecodeAttentionBackend::Auto => seq_len >= 2048,
+        }
     }
 
     pub fn prefill_backend(&self) -> PrefillAttentionBackend {
@@ -603,7 +645,7 @@ impl AttentionKernel {
         let kv_i32 = checked_i32(kv_dim, "Attention KV dimension")?;
         let head_i32 = checked_i32(head_dim, "Attention head dimension")?;
         let heads_per_kv = checked_i32(num_q_heads / num_kv_heads, "Attention heads per KV head")?;
-        checked_i32(num_q_heads, "Attention query head count")?;
+        let num_q_heads_i32 = checked_i32(num_q_heads, "Attention query head count")?;
         let tile_size = Self::tile_size(head_dim)?;
         let shared_mem_bytes = Self::shared_bytes(tile_size, head_dim)?;
 
@@ -611,6 +653,61 @@ impl AttentionKernel {
             .alloc_zeros::<f32>(q_len)
             .map_err(|e| format!("Allocating attention output failed: {e}"))?;
         let scale = 1.0f32 / (head_dim as f32).sqrt();
+        if self.use_split_kv(seq_len) {
+            const SPLIT_SIZE: usize = 1024;
+            let splits = seq_len.div_ceil(SPLIT_SIZE);
+            let splits_i32 = checked_i32(splits, "Split-KV split count")?;
+            let splits_u32 =
+                u32::try_from(splits).map_err(|_| "Split-KV grid exceeds CUDA range")?;
+            let partial_output_len = splits
+                .checked_mul(q_len)
+                .ok_or("Split-KV partial output size overflow")?;
+            let partial_stats_len = splits
+                .checked_mul(num_q_heads)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or("Split-KV partial statistics size overflow")?;
+            let mut partial_output = stream
+                .alloc_zeros::<f32>(partial_output_len)
+                .map_err(|e| format!("Allocating split-KV partial output failed: {e}"))?;
+            let mut partial_stats = stream
+                .alloc_zeros::<f32>(partial_stats_len)
+                .map_err(|e| format!("Allocating split-KV partial statistics failed: {e}"))?;
+            let mut launch = stream.launch_builder(&self.decode_split_kv_f32);
+            launch.arg(q);
+            launch.arg(k_cache);
+            launch.arg(v_cache);
+            launch.arg(&mut partial_output);
+            launch.arg(&mut partial_stats);
+            launch.arg(&seq_i32);
+            launch.arg(&kv_i32);
+            launch.arg(&head_i32);
+            launch.arg(&heads_per_kv);
+            launch.arg(&scale);
+            unsafe {
+                launch.launch(LaunchConfig {
+                    grid_dim: (num_q_heads as u32, splits_u32, 1),
+                    block_dim: (THREADS, 1, 1),
+                    shared_mem_bytes: Self::shared_bytes(256, head_dim)?,
+                })
+            }
+            .map_err(|e| format!("Launching split-KV FP32 attention failed: {e}"))?;
+            let mut reduce = stream.launch_builder(&self.decode_split_kv_reduce_f32);
+            reduce.arg(&partial_output);
+            reduce.arg(&partial_stats);
+            reduce.arg(&mut output_dev);
+            reduce.arg(&splits_i32);
+            reduce.arg(&num_q_heads_i32);
+            reduce.arg(&head_i32);
+            unsafe {
+                reduce.launch(LaunchConfig {
+                    grid_dim: (num_q_heads as u32, 1, 1),
+                    block_dim: (THREADS, 1, 1),
+                    shared_mem_bytes: 2 * std::mem::size_of::<f32>() as u32,
+                })
+            }
+            .map_err(|e| format!("Launching split-KV FP32 attention reduction failed: {e}"))?;
+            return Ok(output_dev);
+        }
         let mut launch = stream.launch_builder(self.decode_function(tile_size));
         launch.arg(q);
         launch.arg(k_cache);
@@ -679,6 +776,62 @@ impl AttentionKernel {
         let tile_size = Self::tile_size(head_dim)?;
         let shared_mem_bytes = Self::shared_bytes(tile_size, head_dim)?;
         let scale = 1.0f32 / (head_dim as f32).sqrt();
+        if self.use_split_kv(seq_len) {
+            const SPLIT_SIZE: usize = 1024;
+            let splits = seq_len.div_ceil(SPLIT_SIZE);
+            let splits_i32 = checked_i32(splits, "Split-KV split count")?;
+            let splits_u32 =
+                u32::try_from(splits).map_err(|_| "Split-KV grid exceeds CUDA range")?;
+            let partial_output_len = splits
+                .checked_mul(q_len)
+                .ok_or("Split-KV partial output size overflow")?;
+            let partial_stats_len = splits
+                .checked_mul(num_q_heads)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or("Split-KV partial statistics size overflow")?;
+            let mut partial_output = stream
+                .alloc_zeros::<f32>(partial_output_len)
+                .map_err(|e| format!("Allocating split-KV partial output failed: {e}"))?;
+            let mut partial_stats = stream
+                .alloc_zeros::<f32>(partial_stats_len)
+                .map_err(|e| format!("Allocating split-KV partial statistics failed: {e}"))?;
+            let mut launch = stream.launch_builder(&self.decode_split_kv_f16);
+            launch.arg(&query);
+            launch.arg(k_cache);
+            launch.arg(v_cache);
+            launch.arg(&mut partial_output);
+            launch.arg(&mut partial_stats);
+            launch.arg(&seq);
+            launch.arg(&kv);
+            launch.arg(&hd);
+            launch.arg(&hpkv);
+            launch.arg(&scale);
+            unsafe {
+                launch.launch(LaunchConfig {
+                    grid_dim: (num_q_heads as u32, splits_u32, 1),
+                    block_dim: (THREADS, 1, 1),
+                    shared_mem_bytes: Self::shared_bytes(256, head_dim)?,
+                })
+            }
+            .map_err(|e| format!("Launching split-KV FP16 attention failed: {e}"))?;
+            let nqh = checked_i32(num_q_heads, "Attention query head count")?;
+            let mut reduce = stream.launch_builder(&self.decode_split_kv_reduce_f16);
+            reduce.arg(&partial_output);
+            reduce.arg(&partial_stats);
+            reduce.arg(&mut output_half);
+            reduce.arg(&splits_i32);
+            reduce.arg(&nqh);
+            reduce.arg(&hd);
+            unsafe {
+                reduce.launch(LaunchConfig {
+                    grid_dim: (num_q_heads as u32, 1, 1),
+                    block_dim: (THREADS, 1, 1),
+                    shared_mem_bytes: 2 * std::mem::size_of::<f32>() as u32,
+                })
+            }
+            .map_err(|e| format!("Launching split-KV FP16 attention reduction failed: {e}"))?;
+            return self.cast_output_f32(stream, &output_half);
+        }
         let mut launch = stream.launch_builder(self.decode_function_f16(tile_size));
         launch.arg(&query);
         launch.arg(k_cache);

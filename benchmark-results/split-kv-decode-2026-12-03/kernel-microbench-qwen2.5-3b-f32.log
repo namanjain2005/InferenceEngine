@@ -1,0 +1,10 @@
+    Finished `release` profile [optimized] target(s) in 0.08s
+     Running `target/release/examples/attention_decode_split_kv_bench 1 50 16 2 128`
+GPU 1; head shape (16 Q, 2 KV, D=128); 50 iterations/sample
+sequence	baseline ms	split-KV ms	speedup	max abs diff
+1023	0.1205	0.1291	0.93x	0.000e0
+1024	0.1200	0.1287	0.93x	0.000e0
+1025	0.1217	0.1292	0.94x	0.000e0
+2048	0.2138	0.1194	1.79x	4.729e-10
+4096	0.5517	0.1468	3.76x	4.329e-10
+8192	1.0456	0.1555	6.72x	3.165e-10

@@ -5,8 +5,8 @@ use inference_engine::gpu::{init_cuda_device, print_gpu_table, query_nvidia_smi,
 use inference_engine::kernels::cublas_linear::CublasLinear;
 use inference_engine::kernels::linear::LinearKernel;
 use inference_engine::kernels::ops::{
-    ArgmaxKernel, AttentionKernel, PrefillAttentionBackend, RmsNormKernel, SwiGluKernel,
-    VectorKernels,
+    ArgmaxKernel, AttentionKernel, DecodeAttentionBackend, PrefillAttentionBackend, RmsNormKernel,
+    SwiGluKernel, VectorKernels,
 };
 use inference_engine::kernels::{LinearOp, WeightFormat};
 use inference_engine::model::{
@@ -72,6 +72,11 @@ struct Args {
     /// `both` (FlashAttention vs CUTLASS FMHA), or `all` to include the ablation.
     #[arg(long, default_value = "flash")]
     prefill_attention: String,
+
+    /// Decode attention partition: `auto` selects split-KV for contexts >=2K,
+    /// `baseline` uses one CTA per query head, `split-kv` splits the cache.
+    #[arg(long, default_value = "auto")]
+    decode_attention: String,
 
     /// Attention and KV-cache representation: `f32` (default) or `f16`.
     /// FP16 enables the V100 WMMA FlashAttention kernel and CUTLASS FMHA.
@@ -181,6 +186,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
     };
+    let decode_attention_mode = match args.decode_attention.to_lowercase().as_str() {
+        "auto" => DecodeAttentionBackend::Auto,
+        "baseline" | "legacy" => DecodeAttentionBackend::Baseline,
+        "split-kv" | "splitkv" => DecodeAttentionBackend::SplitKv,
+        other => {
+            return Err(format!(
+                "Unknown --decode-attention '{other}': expected auto, baseline, or split-kv"
+            )
+            .into());
+        }
+    };
     let attention_f16 = match args.attention_format.to_lowercase().as_str() {
         "f32" | "fp32" => false,
         "f16" | "fp16" => true,
@@ -256,10 +272,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "   -> Attention Q/K/V and KV cache format: {}",
         if attention_f16 { "FP16" } else { "FP32" }
     );
+    println!("   -> Decode attention path: {:?}", decode_attention_mode);
     let rmsnorm = RmsNormKernel::new(&cuda_ctx)?;
     let swiglu = SwiGluKernel::new(&cuda_ctx)?;
     let attention = AttentionKernel::new(&cuda_ctx, &cuda_stream)?;
     attention.set_prefill_backend(prefill_attention_modes[0]);
+    attention.set_decode_backend(decode_attention_mode);
     let vector = VectorKernels::new(&cuda_ctx)?;
     let argmax = ArgmaxKernel::new(&cuda_ctx)?;
 

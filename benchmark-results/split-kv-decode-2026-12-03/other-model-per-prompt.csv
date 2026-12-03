@@ -1,0 +1,49 @@
+model,prompt,name,input_tokens,generated_tokens,decode_steps,baseline_decode_ms,auto_decode_ms,auto_speedup,baseline_auto_output_identical,custom_cublas_ids_identical_baseline,custom_cublas_ids_identical_auto
+1.5B,1,1 - Tiny context,33,13,13,168.56,169.46,0.995x,true,true,true
+1.5B,2,2 - Short context,45,16,15,195.38,195.46,1.000x,true,true,true
+1.5B,3,3 - Medium context,154,16,15,201.52,201.27,1.001x,true,true,true
+1.5B,4,4 - Long context,321,16,15,210.41,210.41,1.000x,true,true,true
+1.5B,5,5 - Long context with repeated structure,282,16,15,207.94,209.09,0.994x,true,true,true
+1.5B,6,6 - Multi-step arithmetic,56,16,15,195.81,195.79,1.000x,true,true,true
+1.5B,7,7 - Compare totals,73,16,15,196.80,197.01,0.999x,true,true,true
+1.5B,8,8 - Exact format,73,16,15,196.83,198.63,0.991x,true,true,true
+1.5B,9,9 - Time extraction,78,16,15,197.29,197.45,0.999x,true,true,true
+1.5B,10,10 - Approximately 1K-token context,1006,12,12,197.86,197.64,1.001x,true,true,true
+1.5B,11,11 - Approximately 4K-token context,4036,2,2,56.27,35.24,1.597x,true,true,true
+1.5B,12,12 - Approximately 8K-token context,8076,2,2,89.38,42.16,2.120x,true,true,true
+3B,1,1 - Tiny context,33,11,11,249.69,250.31,0.998x,true,true,true
+3B,2,2 - Short context,45,16,15,342.14,342.04,1.000x,true,true,true
+3B,3,3 - Medium context,154,16,15,349.03,349.61,0.998x,true,true,true
+3B,4,4 - Long context,321,16,15,360.94,361.59,0.998x,true,true,true
+3B,5,5 - Long context with repeated structure,282,16,15,358.40,358.57,1.000x,true,true,true
+3B,6,6 - Multi-step arithmetic,56,16,15,342.43,343.98,0.995x,true,true,true
+3B,7,7 - Compare totals,73,16,15,343.81,345.86,0.994x,true,true,true
+3B,8,8 - Exact format,73,16,15,343.27,344.40,0.997x,true,true,true
+3B,9,9 - Time extraction,78,16,15,343.79,344.36,0.998x,true,true,true
+3B,10,10 - Approximately 1K-token context,1006,1,1,27.62,27.73,0.996x,true,true,true
+3B,11,11 - Approximately 4K-token context,4036,1,1,42.89,29.95,1.432x,true,true,true
+3B,12,12 - Approximately 8K-token context,8076,1,1,67.46,36.25,1.861x,true,true,true
+7B,1,1 - Tiny context,33,9,9,209.46,211.32,0.991x,true,n/a,n/a
+7B,2,2 - Short context,45,16,15,349.71,351.47,0.995x,true,n/a,n/a
+7B,3,3 - Medium context,154,16,15,356.98,357.74,0.998x,true,n/a,n/a
+7B,4,4 - Long context,321,16,15,365.35,366.59,0.997x,true,n/a,n/a
+7B,5,5 - Long context with repeated structure,282,16,15,362.85,366.04,0.991x,true,n/a,n/a
+7B,6,6 - Multi-step arithmetic,56,16,15,350.22,352.20,0.994x,true,n/a,n/a
+7B,7,7 - Compare totals,73,16,15,351.45,353.11,0.995x,true,n/a,n/a
+7B,8,8 - Exact format,73,16,15,351.48,352.82,0.996x,true,n/a,n/a
+7B,9,9 - Time extraction,78,16,15,352.23,362.02,0.973x,true,n/a,n/a
+7B,10,10 - Approximately 1K-token context,1006,1,1,28.42,28.37,1.002x,true,n/a,n/a
+7B,11,11 - Approximately 4K-token context,4036,16,15,568.13,415.13,1.369x,true,n/a,n/a
+7B,12,12 - Approximately 8K-token context,8076,16,15,791.43,434.27,1.822x,true,n/a,n/a
+14B,1,1 - Tiny context,33,13,13,578.59,578.48,1.000x,true,n/a,n/a
+14B,2,2 - Short context,45,16,15,671.50,669.32,1.003x,true,n/a,n/a
+14B,3,3 - Medium context,154,16,15,679.19,678.94,1.000x,true,n/a,n/a
+14B,4,4 - Long context,321,16,15,694.69,694.16,1.001x,true,n/a,n/a
+14B,5,5 - Long context with repeated structure,282,16,15,691.12,691.50,0.999x,true,n/a,n/a
+14B,6,6 - Multi-step arithmetic,56,16,15,670.46,671.18,0.999x,true,n/a,n/a
+14B,7,7 - Compare totals,73,16,15,672.67,671.89,1.001x,true,n/a,n/a
+14B,8,8 - Exact format,73,16,15,673.69,671.73,1.003x,true,n/a,n/a
+14B,9,9 - Time extraction,78,14,14,627.58,626.94,1.001x,true,n/a,n/a
+14B,10,10 - Approximately 1K-token context,1006,1,1,51.98,51.96,1.000x,true,n/a,n/a
+14B,11,11 - Approximately 4K-token context,4036,16,15,1040.00,779.14,1.335x,true,n/a,n/a
+14B,12,12 - Approximately 8K-token context,8076,6,6,585.39,407.59,1.436x,true,n/a,n/a

@@ -570,3 +570,251 @@ partial four-query tile; its log is
 All runs used a shared Tesla V100-SXM2-32GB with CUDA 12.4 and driver
 550.144.03; see the linked logs for each prompt's timing and any system load
 visible during execution.
+
+## Split-KV decode attention (2026-12-03)
+
+Decode can have too few CTAs when each query head processes the whole cache
+serially. The new split-KV path assigns one CTA per `(query head, 1,024-key
+chunk)`. Each CTA writes its online-softmax maximum, denominator, and output
+numerator; a second kernel merges those partial results with the stable
+log-sum-exp identity. `--decode-attention baseline` selects the previous
+one-CTA-per-query-head kernel, `split-kv` forces split-KV at every length, and
+the default `auto` selects split-KV once the cache has at least 2,048 tokens.
+The threshold preserves the old path where there is little work to divide.
+
+### Isolated decode-attention comparison
+
+Command:
+
+```bash
+cargo run --release --example attention_decode_split_kv_bench -- 1 50
+```
+
+This benchmark uses Qwen2.5-0.5B's `(14 Q heads, 2 KV heads, head_dim 64)`
+shape, deterministic FP32 input, 50 invocations per sample, five warmup calls
+per path, and five alternating baseline/split-KV measurement rounds. Each
+sample includes the public `AttentionKernel` call, device allocations and
+launches, and a stream synchronization; the median of five per-call samples
+is reported. The max difference is measured between the two final output
+vectors for each sequence length.
+
+Environment: Tesla V100-SXM2-32GB, GPU 1, CUDA 12.4, driver 550.144.03. GPU 1
+had 6 MiB reported use and 0% utilization before and after the runs. The other
+devices were shared, but the measured GPU was idle.
+
+| Cache tokens | Baseline ms | Split-KV ms | Speedup | Max abs output diff |
+|---:|---:|---:|---:|---:|
+| 1,023 | 0.1183 | 0.1240 | 0.95x | 0.000e0 |
+| 1,024 | 0.1150 | 0.1129 | 1.02x | 0.000e0 |
+| 1,025 | 0.1091 | 0.1132 | 0.96x | 0.000e0 |
+| 2,048 | 0.2091 | 0.1136 | 1.84x | 5.239e-10 |
+| 4,096 | 0.3840 | 0.1067 | 3.60x | 3.492e-10 |
+| 8,192 | 1.2019 | 0.1691 | 7.11x | 2.474e-10 |
+
+The single-layer benchmark identifies the 2K crossover for this shape and
+supports the `auto` threshold. The 1,023- and 1,025-token cases are about
+4–5% slower with forced split-KV; automatic dispatch leaves them on baseline.
+
+### Full-model synthetic-context comparison
+
+The same exact synthetic prompts were run at 1,023, 1,024, 1,025, 2,048,
+4,096, and 8,192 input tokens with both decode implementations. Each run
+generated 16 tokens (15 decode steps), except that early EOS can shorten
+generation in the built-in prompt suite. Prefill used GEMM with median-of-three
+prefill timing; the table reports end-to-end decode duration for all 15 steps,
+including every model layer and allocation. All six generated output texts
+matched between paths for both FP32 and FP16 attention/cache.
+
+| Input tokens | Attention/cache | Baseline decode ms | Split-KV decode ms | Speedup |
+|---:|---|---:|---:|---:|
+| 1,023 | FP32 | 144.29 | 147.22 | 0.98x |
+| 1,024 | FP32 | 144.01 | 145.78 | 0.99x |
+| 1,025 | FP32 | 144.51 | 145.88 | 0.99x |
+| 2,048 | FP32 | 200.41 | 148.21 | 1.35x |
+| 4,096 | FP32 | 309.02 | 149.08 | 2.07x |
+| 8,192 | FP32 | 526.70 | 152.94 | 3.44x |
+| 1,023 | FP16 | 146.88 | 148.64 | 0.99x |
+| 1,024 | FP16 | 146.06 | 147.68 | 0.99x |
+| 1,025 | FP16 | 147.13 | 148.70 | 0.99x |
+| 2,048 | FP16 | 200.01 | 149.66 | 1.34x |
+| 4,096 | FP16 | 306.48 | 149.92 | 2.04x |
+| 8,192 | FP16 | 520.22 | 155.17 | 3.35x |
+
+These are single-run full-model decode timings on Qwen2.5-0.5B-Instruct
+(24 layers, 14 query heads, 2 KV heads), custom F32 projection weights, on the
+same idle V100 GPU 1. The six context lengths are each a separate invocation;
+the repeated prefill median is only a setup consistency check and is not part
+of the decode figure.
+
+### `BASE_PROMPTS.txt` suite
+
+The complete 12-prompt suite ran on the same 0.5B model with `--linear both`,
+FP32 attention/cache, and `--max-tokens 16`. Baseline and forced split-KV
+produced identical decoded output text for all 24 prompt/backend results. In
+each run, custom and cuBLAS generated identical token IDs on every prompt;
+all finite-logit counts were zero. The per-prompt table reports decode time in
+milliseconds as baseline / forced split-KV. Short prompts stay under the
+2,048-token auto threshold; the longer cases demonstrate the change when
+decode attention actually crosses it.
+
+| Prompt | Input tokens | Generated / steps | Custom baseline / forced split / auto ms | cuBLAS baseline / forced split / auto ms |
+|---|---:|---:|---:|---:|
+| 1 - Tiny context | 33 | 13 / 13 | 80.05 / 82.86 / 85.81 | 84.95 / 76.37 / 76.74 |
+| 2 - Short context | 45 | 16 / 15 | 93.98 / 95.86 / 93.01 | 88.22 / 89.08 / 81.39 |
+| 3 - Medium context | 154 | 16 / 15 | 98.79 / 101.98 / 98.35 | 88.26 / 90.23 / 89.65 |
+| 4 - Long context | 321 | 16 / 15 | 108.31 / 111.46 / 106.96 | 94.27 / 94.44 / 92.56 |
+| 5 - Long context with repeated structure | 282 | 16 / 15 | 105.55 / 108.63 / 104.97 | 100.40 / 94.22 / 92.63 |
+| 6 - Multi-step arithmetic | 56 | 16 / 15 | 93.33 / 96.96 / 94.19 | 93.06 / 95.59 / 88.84 |
+| 7 - Compare totals | 73 | 16 / 15 | 96.24 / 97.43 / 94.80 | 89.27 / 93.97 / 88.14 |
+| 8 - Exact format | 73 | 16 / 15 | 94.32 / 97.63 / 95.09 | 90.62 / 91.24 / 92.15 |
+| 9 - Time extraction | 78 | 16 / 15 | 95.05 / 97.10 / 94.77 | 95.92 / 94.14 / 84.37 |
+| 10 - Approximately 1K-token context | 1,006 | 1 / 1 | 9.89 / 9.95 / 9.81 | 8.79 / 8.93 / 8.86 |
+| 11 - Approximately 4K-token context | 4,036 | 1 / 1 | 21.05 / 10.68 / 10.66 | 20.05 / 9.77 / 9.73 |
+| 12 - Approximately 8K-token context | 8,076 | 2 / 2 | 72.31 / 23.58 / 23.91 | 70.32 / 21.48 / 21.21 |
+
+For the default `auto` mode, a separate full suite completed all 12 prompts;
+all 24 decoded texts matched the baseline, and custom/cuBLAS token IDs matched
+within each prompt. `auto` uses the baseline on prompts 1–10 and split-KV on
+prompts 11–12 in this model run. The table reports each mode's single-run
+decode timing, including the normal run-to-run noise. Raw logs contain the full command output,
+per-prompt output, timing, token agreement, and finite-logit checks:
+
+- [isolated kernel comparison](benchmark-results/split-kv-decode-2026-12-03/kernel-microbench-f32.log)
+- [synthetic contexts, FP32 baseline](benchmark-results/split-kv-decode-2026-12-03/contexts-baseline-f32.log)
+- [synthetic contexts, FP32 split-KV](benchmark-results/split-kv-decode-2026-12-03/contexts-splitkv-f32.log)
+- [synthetic contexts, FP16 baseline](benchmark-results/split-kv-decode-2026-12-03/contexts-baseline-f16.log)
+- [synthetic contexts, FP16 split-KV](benchmark-results/split-kv-decode-2026-12-03/contexts-splitkv-f16.log)
+- [built-in prompt suite, baseline](benchmark-results/split-kv-decode-2026-12-03/prompt-suite-baseline-f32.log)
+- [built-in prompt suite, split-KV](benchmark-results/split-kv-decode-2026-12-03/prompt-suite-splitkv-f32.log)
+- [built-in prompt suite, auto](benchmark-results/split-kv-decode-2026-12-03/prompt-suite-auto-f32.log)
+
+The dispatch threshold was also exercised at the exact transition. With
+`--max-tokens 2`, input lengths 2,047, 2,048, and 2,049 yield first decode
+cache lengths 2,048, 2,049, and 2,050, respectively. Auto completed all three
+cases and produced the same output text as baseline in every case; the first
+uses baseline and the latter two use split-KV. These one-step timings are too
+short for a useful performance comparison, so they are correctness/dispatch
+checks only. Logs:
+[baseline](benchmark-results/split-kv-decode-2026-12-03/auto-threshold-baseline-f32.log),
+[auto](benchmark-results/split-kv-decode-2026-12-03/auto-threshold-auto-f32.log).
+
+Reproduce the context boundary runs and prompt suites with:
+
+```bash
+cargo run --release -- --gpu 1 \
+  --model-dir /home/23uec572/Naman_jain/InferenceEngine/models/Qwen2.5-0.5B-Instruct \
+  --benchmark-contexts 1023,1024,1025,2048,4096,8192 \
+  --bench-prefill --bench-repeat 3 --max-tokens 16 --linear custom \
+  --decode-attention baseline
+cargo run --release -- --gpu 1 \
+  --model-dir /home/23uec572/Naman_jain/InferenceEngine/models/Qwen2.5-0.5B-Instruct \
+  --benchmark-contexts 1023,1024,1025,2048,4096,8192 \
+  --bench-prefill --bench-repeat 3 --max-tokens 16 --linear custom \
+  --decode-attention split-kv
+cargo run --release -- --gpu 1 \
+  --model-dir /home/23uec572/Naman_jain/InferenceEngine/models/Qwen2.5-0.5B-Instruct \
+  --max-tokens 16 --linear both --decode-attention baseline
+cargo run --release -- --gpu 1 \
+  --model-dir /home/23uec572/Naman_jain/InferenceEngine/models/Qwen2.5-0.5B-Instruct \
+  --max-tokens 16 --linear both --decode-attention split-kv
+```
+
+Only the 0.5B fixture was available at the start of this change; the larger
+snapshots were then downloaded and measured as documented below. Timing tables
+are one full-model pass per path and can vary with load, while isolated kernel
+samples use an alternating median protocol.
+
+## Split-KV on larger Qwen2.5 checkpoints (2026-12-03)
+
+After the 0.5B run, I downloaded and validated Qwen2.5-1.5B, 3B, 7B, and 14B
+snapshots; pinned revisions and disk locations are listed in
+[`MODEL_CHECKPOINTS.md`](MODEL_CHECKPOINTS.md). All runs used Tesla
+V100-SXM2-32GB GPU 1, CUDA 12.4, driver 550.144.03, FP32 Q/K/V and KV cache,
+`--max-tokens 16`, and the same `BASE_PROMPTS.txt` suite. The 1.5B and 3B
+models used F32 projection weights and both custom/cuBLAS linear backends;
+7B and 14B used INT8 projection weights and the custom linear backend to fit
+the 32 GB GPU. Baseline/auto runs were separate processes run serially on GPU
+1. Prompt timings include all model layers but exclude checkpoint loading and
+prefill. Each timing is one run and may include normal GPU timing variation.
+
+Auto matched baseline decoded text on all 48 model/prompt cases. All 1.5B/3B
+cases reported identical custom/cuBLAS token IDs within each run and zero
+non-finite logits. The INT8 7B/14B runs used only custom linear and completed
+all prompts successfully; those single-backend runs do not report the
+cross-backend logit finite-value check. The per-prompt CSV records prompt name and input
+length, generated/decode steps, baseline and auto decode ms, speed ratio, and
+output comparison; the raw logs preserve complete outputs and CLI commands.
+
+| Model | Projection weights / linear backend | Prompt 11, 4,036 tokens, baseline → auto | Prompt 12, 8,076 tokens, baseline → auto | Output match |
+|---|---|---:|---:|---|
+| Qwen2.5-1.5B | F32 / custom + cuBLAS | 56.27 → 35.24 ms (1.60x) | 89.38 → 42.16 ms (2.12x) | 12/12 prompts |
+| Qwen2.5-3B | F32 / custom + cuBLAS | 42.89 → 29.95 ms (1.43x) | 67.46 → 36.25 ms (1.86x) | 12/12 prompts |
+| Qwen2.5-7B | INT8 / custom | 568.13 → 415.13 ms (1.37x) | 791.43 → 434.27 ms (1.82x) | 12/12 prompts |
+| Qwen2.5-14B | INT8 / custom | 1,040.00 → 779.14 ms (1.34x) | 585.39 → 407.59 ms (1.44x) | 12/12 prompts |
+
+Short prompt decode times were effectively unchanged by auto dispatch, with
+all per-prompt values in
+[`other-model-per-prompt.csv`](benchmark-results/split-kv-decode-2026-12-03/other-model-per-prompt.csv).
+Prompts 11 and 12 start past the 2,048-token cache threshold, so auto selects
+split-KV on those cases. Prompt 10 starts at 1,006 tokens and generally stays
+on baseline; generation that crosses the threshold is dispatched dynamically.
+
+The isolated attention benchmark was also rerun with each model's GQA head
+shape, using deterministic F32 inputs, 50 invocations/sample, five warmup
+calls, five alternating samples per path, and median per-call duration. The
+public attention call includes scratch/output allocation, launch, and stream
+synchronization. Differences are max absolute output error.
+
+| Model shape (Q / KV / D) | Cache | Baseline ms | Split-KV ms | Speedup | Max abs diff |
+|---|---:|---:|---:|---:|---:|
+| 1.5B (12 / 2 / 128) | 1,023 | 0.1202 | 0.1296 | 0.93x | 0 |
+|  | 1,024 | 0.1196 | 0.1296 | 0.92x | 0 |
+|  | 1,025 | 0.1217 | 0.1299 | 0.94x | 0 |
+|  | 2,048 | 0.2135 | 0.1193 | 1.79x | 4.729e-10 |
+|  | 4,096 | 0.5272 | 0.1467 | 3.59x | 4.329e-10 |
+|  | 8,192 | 1.0433 | 0.1525 | 6.84x | 3.165e-10 |
+| 3B (16 / 2 / 128) | 1,023 | 0.1205 | 0.1291 | 0.93x | 0 |
+|  | 1,024 | 0.1200 | 0.1287 | 0.93x | 0 |
+|  | 1,025 | 0.1217 | 0.1292 | 0.94x | 0 |
+|  | 2,048 | 0.2138 | 0.1194 | 1.79x | 4.729e-10 |
+|  | 4,096 | 0.5517 | 0.1468 | 3.76x | 4.329e-10 |
+|  | 8,192 | 1.0456 | 0.1555 | 6.72x | 3.165e-10 |
+| 7B (28 / 4 / 128) | 1,023 | 0.1036 | 0.1113 | 0.93x | 0 |
+|  | 1,024 | 0.1032 | 0.1113 | 0.93x | 0 |
+|  | 1,025 | 0.1036 | 0.1111 | 0.93x | 0 |
+|  | 2,048 | 0.2654 | 0.1455 | 1.82x | 4.293e-10 |
+|  | 4,096 | 0.5238 | 0.1525 | 3.44x | 4.293e-10 |
+|  | 8,192 | 1.0367 | 0.1687 | 6.14x | 3.129e-10 |
+| 14B (40 / 8 / 128) | 1,023 | 0.1374 | 0.1451 | 0.95x | 0 |
+|  | 1,024 | 0.1368 | 0.1443 | 0.95x | 0 |
+|  | 1,025 | 0.1388 | 0.1453 | 0.96x | 0 |
+|  | 2,048 | 0.2652 | 0.1465 | 1.81x | 8.367e-10 |
+|  | 4,096 | 0.5218 | 0.1590 | 3.28x | 5.675e-10 |
+|  | 8,192 | 1.0361 | 0.3118 | 3.32x | 3.929e-10 |
+
+The measured 2K crossover held for every tested head shape. Below 2K, forced
+split-KV costs roughly 4–8% for these larger shapes; at 2K it is 1.79–1.82x
+faster and remains faster through 8K. The 14B 8K split result is slower than
+the other shapes but still 3.32x faster than its one-CTA baseline. This
+supports keeping the current 2,048-token auto threshold on V100 for these
+four GQA shapes; it does not establish a threshold for other GPUs.
+
+Reproduce a prompt pair with this pattern (set projection weight format and
+linear backend to match the model configuration above):
+
+```bash
+cargo run --release -- --gpu 1 --model-dir models/Qwen2.5-3B-Instruct \
+  --weight-format f32 --max-tokens 16 --linear both \
+  --decode-attention baseline
+cargo run --release -- --gpu 1 --model-dir models/Qwen2.5-3B-Instruct \
+  --weight-format f32 --max-tokens 16 --linear both \
+  --decode-attention auto
+```
+
+Per-shape isolated logs are
+[`1.5B`](benchmark-results/split-kv-decode-2026-12-03/kernel-microbench-qwen2.5-1.5b-f32.log),
+[`3B`](benchmark-results/split-kv-decode-2026-12-03/kernel-microbench-qwen2.5-3b-f32.log),
+[`7B`](benchmark-results/split-kv-decode-2026-12-03/kernel-microbench-qwen2.5-7b-f32.log), and
+[`14B`](benchmark-results/split-kv-decode-2026-12-03/kernel-microbench-qwen2.5-14b-f32.log).
+The prompt suite logs are in the same directory as
+`prompt-suite-qwen2.5-{1.5b,3b,7b,14b}-{baseline,auto}-{f32,int8}.log`.

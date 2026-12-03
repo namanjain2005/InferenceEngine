@@ -1,6 +1,6 @@
 mod kernels;
 
 pub use kernels::{
-    ArgmaxKernel, AttentionKernel, PrefillAttentionBackend, RmsNormKernel, SwiGluKernel,
-    VectorKernels,
+    ArgmaxKernel, AttentionKernel, DecodeAttentionBackend, PrefillAttentionBackend, RmsNormKernel,
+    SwiGluKernel, VectorKernels,
 };

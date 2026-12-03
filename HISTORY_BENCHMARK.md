@@ -1,7 +1,7 @@
 # Git history review and per-case benchmark
 
 Reviewed the relevant attention, prefill, and benchmark history through
-`47960ee` (2026-10-20), including the attention experiment branches. This file
+`dd79689` (2026-10-24), including the attention experiment branches. This file
 groups the larger changes, records which evidence exists for each group, and
 gives the latest complete per-prompt run. `BENCHMARK.md` remains the source for
 the historical prefill and backend comparison tables; it has prompt-by-prompt
@@ -757,3 +757,163 @@ Tesla V100-SXM2-32GB devices. GPU utilization and free memory changed during
 the runs; see raw logs for commands, per-prompt timing, and token/logit results.
 Reproduction commands and benchmark interpretation are maintained in
 [`BENCHMARK.md`](BENCHMARK.md) and [`CUTLASS.md`](CUTLASS.md).
+
+## Split-KV decode attention (working-tree change against `dd79689`)
+
+Commit-level summary: add a selectable split-KV decode implementation for
+FP32 and FP16 cache formats. A CTA computes one query head over a 1,024-token
+cache chunk and writes its online-softmax statistics and unnormalized output;
+a merge kernel combines the chunks. `--decode-attention baseline` retains the
+previous one-CTA-per-head path, `split-kv` forces the new path, and default
+`auto` dispatches to split-KV at cache lengths of 2,048 or more. Add an
+alternating isolated benchmark with output-difference checking and archive raw
+logs. The change is uncommitted and based on `dd79689`.
+
+Environment: Qwen2.5-0.5B-Instruct, Tesla V100-SXM2-32GB GPU 1, CUDA 12.4,
+driver 550.144.03. Attention shape is 14 query heads / 2 KV heads / dimension
+64, 24 layers. GPU 1 was idle (6 MiB use, 0% utilization before and after);
+other GPUs on the host were shared. At the initial implementation run, this
+checkout's model folder was empty, so the available fixture at
+`/home/23uec572/Naman_jain/InferenceEngine/models/` was used. Larger fixtures
+were downloaded and tested in the extension recorded below.
+
+### Per-prompt evidence
+
+Every output from the forced baseline and forced split-KV full suites was
+identical as decoded text for both linear backends (24/24 prompt/backend
+outputs). In each suite, custom and cuBLAS token IDs matched for every
+prompt, and each logits check reported zero non-finite values. `auto` also
+completed all prompts and matched baseline decoded text 24/24; its custom and
+cuBLAS token IDs matched within every case. The table lists the input and
+generation lengths checked per prompt; the complete baseline/split timing
+pairs are in the linked `BENCHMARK.md` table.
+
+| Prompt | Input tokens | Generated / decode steps | Baseline vs split-KV output | Result |
+|---|---:|---:|---|---|
+| 1 - Tiny context | 33 | 13 / 13 | Identical, custom and cuBLAS | Pass |
+| 2 - Short context | 45 | 16 / 15 | Identical, custom and cuBLAS | Pass |
+| 3 - Medium context | 154 | 16 / 15 | Identical, custom and cuBLAS | Pass |
+| 4 - Long context | 321 | 16 / 15 | Identical, custom and cuBLAS | Pass |
+| 5 - Long context with repeated structure | 282 | 16 / 15 | Identical, custom and cuBLAS | Pass |
+| 6 - Multi-step arithmetic | 56 | 16 / 15 | Identical, custom and cuBLAS | Pass |
+| 7 - Compare totals | 73 | 16 / 15 | Identical, custom and cuBLAS | Pass |
+| 8 - Exact format | 73 | 16 / 15 | Identical, custom and cuBLAS | Pass |
+| 9 - Time extraction | 78 | 16 / 15 | Identical, custom and cuBLAS | Pass |
+| 10 - Approximately 1K-token context | 1,006 | 1 / 1 | Identical, custom and cuBLAS | Pass |
+| 11 - Approximately 4K-token context | 4,036 | 1 / 1 | Identical, custom and cuBLAS | Pass |
+| 12 - Approximately 8K-token context | 8,076 | 2 / 2 | Identical, custom and cuBLAS | Pass |
+
+### Targeted sequence and kernel evidence
+
+The isolated benchmark used 50 calls per sample, five warmups, five
+alternating samples per path, stream synchronization, and median per-call
+timing. Its public attention calls include output/scratch allocation and the
+split merge. Every output matched the baseline within the recorded max
+absolute difference.
+
+| Cache tokens | Baseline ms | Split-KV ms | Speedup | Max output difference | Result |
+|---:|---:|---:|---:|---:|---|
+| 1,023 | 0.1183 | 0.1240 | 0.95x | 0.000e0 | Pass |
+| 1,024 | 0.1150 | 0.1129 | 1.02x | 0.000e0 | Pass |
+| 1,025 | 0.1091 | 0.1132 | 0.96x | 0.000e0 | Pass |
+| 2,048 | 0.2091 | 0.1136 | 1.84x | 5.239e-10 | Pass |
+| 4,096 | 0.3840 | 0.1067 | 3.60x | 3.492e-10 | Pass |
+| 8,192 | 1.2019 | 0.1691 | 7.11x | 2.474e-10 | Pass |
+
+Separate full-model runs exercised the same six input lengths with FP32 and
+FP16 attention/cache, generated 16 tokens in 15 decode steps at each case,
+and matched decoded output text at all 12 precision/context combinations.
+Decode duration per case (baseline / split-KV) was:
+
+| Input tokens | FP32 ms | FP16 ms |
+|---:|---:|---:|
+| 1,023 | 144.29 / 147.22 | 146.88 / 148.64 |
+| 1,024 | 144.01 / 145.78 | 146.06 / 147.68 |
+| 1,025 | 144.51 / 145.88 | 147.13 / 148.70 |
+| 2,048 | 200.41 / 148.21 | 200.01 / 149.66 |
+| 4,096 | 309.02 / 149.08 | 306.48 / 149.92 |
+| 8,192 | 526.70 / 152.94 | 520.22 / 155.17 |
+
+The auto-dispatch edge was checked separately with 2,047, 2,048, and 2,049
+input tokens and one decode step. Their first cache lengths were 2,048,
+2,049, and 2,050, respectively; auto used baseline for the first and split-KV
+for the latter two. All three outputs matched the baseline. Since each case
+measured only one decode step, the timings are retained in raw logs as a
+dispatch/correctness check rather than a speed claim.
+
+The results support the 2,048-token dispatch threshold on this V100/model
+shape: isolated attention is 1.84x faster at 2K, increasing to 7.11x at 8K;
+full-model decode is 1.34–3.44x faster at 2K–8K in FP32 and 1.34–3.35x in
+FP16. Forced split-KV is about 1–5% slower below the crossover. The full
+suite and raw logs, including each custom/cuBLAS prompt timing, are maintained
+in [`BENCHMARK.md`](BENCHMARK.md).
+
+### Validation and archived logs
+
+| Check | Result |
+|---|---|
+| `cargo check --all-targets` | Passed after adding the split-KV API and benchmark example. |
+| `cargo test --all-targets` | Passed: 2 library tests; binary and all three example targets passed with 0 tests. |
+| NVRTC runtime compile and short split-KV decode | Passed on GPU 1; FP32 inference completed. |
+| Isolated attention comparison at six cache lengths | Passed; max absolute difference at most 5.239e-10. |
+| Synthetic full-model cases, FP32 and FP16 | Passed all 12 precision/length cases with identical decoded text. |
+| Auto threshold at input lengths 2,047 / 2,048 / 2,049 | Passed; first decode cache lengths 2,048 / 2,049 / 2,050; auto output matched baseline in all three cases. |
+| `BASE_PROMPTS.txt`, forced baseline vs split-KV | Passed all 12 prompts on custom and cuBLAS; 24/24 decoded outputs identical, token IDs identical within each run, zero non-finite logits. |
+| `BASE_PROMPTS.txt`, auto dispatch | Passed all 12 prompts on custom and cuBLAS; 24/24 decoded outputs matched baseline. |
+
+Raw logs are in
+[`benchmark-results/split-kv-decode-2026-12-03/`](benchmark-results/split-kv-decode-2026-12-03/).
+Commands and the detailed per-prompt table are in
+[`BENCHMARK.md`](BENCHMARK.md). At this initial run, larger-model thresholds
+were unmeasured; later checkpoint results are documented below. Do not
+extrapolate V100 results to other GPUs.
+
+### Larger-model extension (same working-tree change)
+
+Downloaded and validated pinned snapshots of Qwen2.5-1.5B, 3B, 7B, and 14B.
+The current files live under the gitignored `models/` directory for 1.5B/3B;
+7B/14B use `/tmp/InferenceEngine-models/` with symlinks in `models/` because
+the home quota limited storage. Exact Hub revisions and sizes are recorded in
+[`MODEL_CHECKPOINTS.md`](MODEL_CHECKPOINTS.md). The single-layer benchmark was
+run for every model's query/KV head shape. At 2,048 tokens, split-KV speedups
+were 1.79x (1.5B), 1.79x (3B), 1.82x (7B), and 1.81x (14B); at 8,192 tokens
+they were 6.84x, 6.72x, 6.14x, and 3.32x respectively. At 1,023–1,025 tokens
+the split path was 4–8% slower. Every output difference was at most
+8.367e-10. These kernel measurements used F32 inputs on Tesla V100-SXM2-32GB
+GPU 1 and the same alternating median timing method as the initial shape.
+
+The complete 12-prompt baseline/auto suite ran per checkpoint with FP32
+attention/cache and `--max-tokens 16`. The 1.5B/3B used F32 projection weights
+with custom and cuBLAS; 7B/14B used INT8 weights with custom linear to fit GPU
+memory. Auto matched baseline decoded text on all 48 model/prompt cases. Both
+linear backends generated identical token IDs for 1.5B/3B; all logit checks
+had zero non-finite values. The single-backend 7B/14B logs report successful
+completion, but do not include the cross-backend logit finite-value check.
+Prompt 11 (4,036 input tokens) and prompt 12 (8,076) show the long context
+decode changes:
+
+| Model | Weight format / linear backend | 4K prompt baseline → auto | 8K prompt baseline → auto | Text matches |
+|---|---|---:|---:|---|
+| Qwen2.5-1.5B | F32 / custom + cuBLAS | 56.27 → 35.24 ms | 89.38 → 42.16 ms | 12/12 |
+| Qwen2.5-3B | F32 / custom + cuBLAS | 42.89 → 29.95 ms | 67.46 → 36.25 ms | 12/12 |
+| Qwen2.5-7B | INT8 / custom | 568.13 → 415.13 ms | 791.43 → 434.27 ms | 12/12 |
+| Qwen2.5-14B | INT8 / custom | 1,040.00 → 779.14 ms | 585.39 → 407.59 ms | 12/12 |
+
+These are single-run prompt measurements. Timing is per-prompt decode time;
+the table excludes model loading and prefill. The 14B INT8 checkpoint requires
+about 16 GiB estimated resident weight memory and takes a separate startup and
+upload period before each policy run. GPU 1 was used serially for all models
+to avoid cross-run inference contention; other host GPUs were shared. Per-
+prompt timings, generation counts, speed ratios, and baseline/auto text
+comparisons are in
+[`benchmark-results/split-kv-decode-2026-12-03/other-model-per-prompt.csv`](benchmark-results/split-kv-decode-2026-12-03/other-model-per-prompt.csv).
+Raw logs include full output, custom/cuBLAS token comparisons, and finite-logit
+checks. The detailed shape-specific kernel table and reproduction commands
+are in [`BENCHMARK.md`](BENCHMARK.md).
+
+| Additional check | Result |
+|---|---|
+| `--check-model`, 1.5B / 3B / 7B / 14B | Passed; 1.54B / 3.09B / 7.62B / 14.77B parameters validated. |
+| Isolated GQA shape microbenchmarks | Passed all 24 shape/length cases; max absolute output difference 8.367e-10. |
+| 1.5B and 3B prompt suites | 12/12 baseline/auto text matches per model; custom/cuBLAS IDs identical; zero non-finite logits. |
+| 7B and 14B prompt suites | 12/12 baseline/auto text matches per model; both runs completed successfully. |
