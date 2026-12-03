@@ -1,0 +1,620 @@
+    Checking Engine v0.1.0 (/home/23uec572/Naman_jain/InferenceEngine/tes/InferenceEngine)
+warning: empty line after doc comment
+   --> src/model.rs:283:5
+    |
+283 | /     /// `forward_token_hidden` returns the residual directly.
+284 | |
+    | |_^
+285 |       fn forward_core(
+    |       --------------- the comment documents this function
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#empty_line_after_doc_comments
+    = note: `#[warn(clippy::empty_line_after_doc_comments)]` on by default
+    = help: if the empty line is unintentional, remove it
+
+warning: manual implementation of `.is_multiple_of()`
+  --> src/config.rs:51:12
+   |
+51 |         if self.hidden_size % self.num_attention_heads != 0 {
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!self.hidden_size.is_multiple_of(self.num_attention_heads)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+   = note: `#[warn(clippy::manual_is_multiple_of)]` on by default
+
+warning: manual implementation of `.is_multiple_of()`
+  --> src/config.rs:57:12
+   |
+57 |         if self.num_attention_heads % self.num_key_value_heads != 0 {
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!self.num_attention_heads.is_multiple_of(self.num_key_value_heads)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: manual implementation of `.is_multiple_of()`
+  --> src/config.rs:63:12
+   |
+63 |         if self.head_dim() % 2 != 0 {
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!self.head_dim().is_multiple_of(2)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: this `map_or` can be simplified
+  --> src/kernels/cublas_linear.rs:87:16
+   |
+87 |             || bias_len.map_or(false, |b| b != out_features)
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#unnecessary_map_or
+   = note: `#[warn(clippy::unnecessary_map_or)]` on by default
+help: use `is_some_and` instead
+   |
+87 -             || bias_len.map_or(false, |b| b != out_features)
+87 +             || bias_len.is_some_and(|b| b != out_features)
+   |
+
+warning: this function has too many arguments (8/7)
+   --> src/kernels/cublas_linear.rs:132:5
+    |
+132 | /     fn gemm_f16_weights(
+133 | |         &self,
+134 | |         stream: &Arc<CudaStream>,
+135 | |         input: &CudaSlice<f32>,
+...   |
+140 | |         out_features: usize,
+141 | |     ) -> Result<CudaSlice<f32>, String> {
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+    = note: `#[warn(clippy::too_many_arguments)]` on by default
+
+warning: this function has too many arguments (8/7)
+   --> src/kernels/linear.rs:118:5
+    |
+118 | /     pub fn forward_weight(
+119 | |         &self,
+120 | |         stream: &Arc<CudaStream>,
+121 | |         input: &CudaSlice<f32>,
+...   |
+126 | |         out_features: usize,
+127 | |     ) -> Result<CudaSlice<f32>, String> {
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (10/7)
+   --> src/kernels/linear.rs:157:5
+    |
+157 | /     fn forward_low<T: cudarc::driver::DeviceRepr>(
+158 | |         &self,
+159 | |         stream: &Arc<CudaStream>,
+160 | |         input: &CudaSlice<f32>,
+...   |
+167 | |         dtype: i32,
+168 | |     ) -> Result<CudaSlice<f32>, String> {
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (8/7)
+   --> src/kernels/linear.rs:235:5
+    |
+235 | /     pub fn forward_gemm_weight(
+236 | |         &self,
+237 | |         stream: &Arc<CudaStream>,
+238 | |         input: &CudaSlice<f32>,
+...   |
+243 | |         out_features: usize,
+244 | |     ) -> Result<CudaSlice<f32>, String> {
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (10/7)
+   --> src/kernels/linear.rs:274:5
+    |
+274 | /     fn forward_gemm_low<T: cudarc::driver::DeviceRepr>(
+275 | |         &self,
+276 | |         stream: &Arc<CudaStream>,
+277 | |         input: &CudaSlice<f32>,
+...   |
+284 | |         dtype: i32,
+285 | |     ) -> Result<CudaSlice<f32>, String> {
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (8/7)
+   --> src/kernels/linear.rs:356:5
+    |
+356 | /     pub fn forward(
+357 | |         &self,
+358 | |         stream: &Arc<CudaStream>,
+359 | |         input: &CudaSlice<f32>,
+...   |
+364 | |         out_features: usize,
+365 | |     ) -> Result<CudaSlice<f32>, String> {
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this `map_or` can be simplified
+   --> src/kernels/linear.rs:380:16
+    |
+380 |             || bias.map_or(false, |b| b.len() != out_features)
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#unnecessary_map_or
+help: use `is_some_and` instead
+    |
+380 -             || bias.map_or(false, |b| b.len() != out_features)
+380 +             || bias.is_some_and(|b| b.len() != out_features)
+    |
+
+warning: this function has too many arguments (8/7)
+   --> src/kernels/linear.rs:438:5
+    |
+438 | /     pub fn forward_gemm(
+439 | |         &self,
+440 | |         stream: &Arc<CudaStream>,
+441 | |         input: &CudaSlice<f32>,
+...   |
+446 | |         out_features: usize,
+447 | |     ) -> Result<CudaSlice<f32>, String> {
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this `map_or` can be simplified
+   --> src/kernels/linear.rs:473:16
+    |
+473 |             || bias.map_or(false, |b| b.len() != out_features)
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#unnecessary_map_or
+help: use `is_some_and` instead
+    |
+473 -             || bias.map_or(false, |b| b.len() != out_features)
+473 +             || bias.is_some_and(|b| b.len() != out_features)
+    |
+
+warning: this function has too many arguments (9/7)
+   --> src/kernels/ops/kernels.rs:629:5
+    |
+629 | /     pub fn forward(
+630 | |         &self,
+631 | |         stream: &Arc<CudaStream>,
+632 | |         q: &CudaSlice<f32>,
+...   |
+638 | |         head_dim: usize,
+639 | |     ) -> Result<CudaSlice<f32>, String> {
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: manual implementation of `.is_multiple_of()`
+   --> src/kernels/ops/kernels.rs:643:12
+    |
+643 |         if num_q_heads % num_kv_heads != 0 {
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!num_q_heads.is_multiple_of(num_kv_heads)`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: manual implementation of `.is_multiple_of()`
+   --> src/kernels/ops/kernels.rs:773:12
+    |
+773 |         if num_q_heads % num_kv_heads != 0 {
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!num_q_heads.is_multiple_of(num_kv_heads)`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: manual implementation of `.is_multiple_of()`
+    --> src/kernels/ops/kernels.rs:1001:12
+     |
+1001 |         if num_q_heads % num_kv_heads != 0 {
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!num_q_heads.is_multiple_of(num_kv_heads)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: manual implementation of `.is_multiple_of()`
+    --> src/kernels/ops/kernels.rs:1099:12
+     |
+1099 |         if num_q_heads % num_kv_heads != 0 {
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!num_q_heads.is_multiple_of(num_kv_heads)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: manual implementation of `.is_multiple_of()`
+    --> src/kernels/ops/kernels.rs:1214:16
+     |
+1214 |             && head_dim % 16 == 0
+     |                ^^^^^^^^^^^^^^^^^^ help: replace with: `head_dim.is_multiple_of(16)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: manual implementation of `.is_multiple_of()`
+    --> src/kernels/ops/kernels.rs:1366:27
+     |
+1366 |         if hidden == 0 || table.len() % hidden != 0 || token >= table.len() / hidden {
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!table.len().is_multiple_of(hidden)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: this function has too many arguments (9/7)
+    --> src/kernels/ops/kernels.rs:1391:5
+     |
+1391 | /     pub fn rope(
+1392 | |         &self,
+1393 | |         stream: &Arc<CudaStream>,
+1394 | |         q: &CudaSlice<f32>,
+...    |
+1400 | |         theta: f32,
+1401 | |     ) -> Result<(CudaSlice<f32>, CudaSlice<f32>), String> {
+     | |_________________________________________________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: manual implementation of `.is_multiple_of()`
+    --> src/kernels/ops/kernels.rs:1402:12
+     |
+1402 |         if dim % 2 != 0 || q.len() != q_heads * dim || k.len() != kv_heads * dim {
+     |            ^^^^^^^^^^^^ help: replace with: `!dim.is_multiple_of(2)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: this function has too many arguments (8/7)
+    --> src/kernels/ops/kernels.rs:1440:5
+     |
+1440 | /     pub fn append_cache(
+1441 | |         &self,
+1442 | |         stream: &Arc<CudaStream>,
+1443 | |         k: &CudaSlice<f32>,
+...    |
+1448 | |         kv_dim: usize,
+1449 | |     ) -> Result<(), String> {
+     | |___________________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this `map_or` can be simplified
+    --> src/kernels/ops/kernels.rs:1452:16
+     |
+1452 |               || pos
+     |  ________________^
+1453 | |                 .checked_add(1)
+1454 | |                 .and_then(|n| n.checked_mul(kv_dim))
+1455 | |                 .map_or(true, |n| n > cache_k.len() || n > cache_v.len())
+     | |_________________________________________________________________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#unnecessary_map_or
+help: use `is_none_or` instead
+     |
+1455 -                 .map_or(true, |n| n > cache_k.len() || n > cache_v.len())
+1455 +                 .is_none_or(|n| n > cache_k.len() || n > cache_v.len())
+     |
+
+warning: manual implementation of `.is_multiple_of()`
+    --> src/kernels/ops/kernels.rs:1488:48
+     |
+1488 |         if tokens.is_empty() || hidden == 0 || table.len() % hidden != 0 {
+     |                                                ^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!table.len().is_multiple_of(hidden)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: manual implementation of `.is_multiple_of()`
+    --> src/kernels/ops/kernels.rs:1545:12
+     |
+1545 |         if dim % 2 != 0 || batch == 0 {
+     |            ^^^^^^^^^^^^ help: replace with: `!dim.is_multiple_of(2)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: manual implementation of `.is_multiple_of()`
+    --> src/kernels/ops/kernels.rs:1605:12
+     |
+1605 |         if dim % 2 != 0
+     |            ^^^^^^^^^^^^ help: replace with: `!dim.is_multiple_of(2)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+
+warning: this function has too many arguments (9/7)
+    --> src/kernels/ops/kernels.rs:1695:5
+     |
+1695 | /     pub fn append_cache_batch(
+1696 | |         &self,
+1697 | |         stream: &Arc<CudaStream>,
+1698 | |         k: &CudaSlice<f32>,
+...    |
+1704 | |         kv_dim: usize,
+1705 | |     ) -> Result<(), String> {
+     | |___________________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this `map_or` can be simplified
+    --> src/kernels/ops/kernels.rs:1718:12
+     |
+1718 |           if end
+     |  ____________^
+1719 | |             .checked_mul(kv_dim)
+1720 | |             .map_or(true, |n| n > cache_k.len() || n > cache_v.len())
+     | |_____________________________________________________________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#unnecessary_map_or
+help: use `is_none_or` instead
+     |
+1720 -             .map_or(true, |n| n > cache_k.len() || n > cache_v.len())
+1720 +             .is_none_or(|n| n > cache_k.len() || n > cache_v.len())
+     |
+
+warning: this function has too many arguments (9/7)
+    --> src/kernels/ops/kernels.rs:1749:5
+     |
+1749 | /     pub fn append_cache_batch_f16(
+1750 | |         &self,
+1751 | |         stream: &Arc<CudaStream>,
+1752 | |         k: &CudaSlice<f32>,
+...    |
+1758 | |         kv_dim: usize,
+1759 | |     ) -> Result<(), String> {
+     | |___________________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (8/7)
+  --> src/kernels/mod.rs:64:5
+   |
+64 | /     fn gemm(
+65 | |         &self,
+66 | |         stream: &Arc<CudaStream>,
+67 | |         input: &CudaSlice<f32>,
+...  |
+72 | |         out_features: usize,
+73 | |     ) -> Result<CudaSlice<f32>, String>;
+   | |_______________________________________^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (8/7)
+  --> src/kernels/mod.rs:77:5
+   |
+77 | /     fn gemv_batched(
+78 | |         &self,
+79 | |         stream: &Arc<CudaStream>,
+80 | |         input: &CudaSlice<f32>,
+...  |
+85 | |         out_features: usize,
+86 | |     ) -> Result<CudaSlice<f32>, String>;
+   | |_______________________________________^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (8/7)
+   --> src/kernels/mod.rs:97:5
+    |
+ 97 | /     fn gemm_weight(
+ 98 | |         &self,
+ 99 | |         stream: &Arc<CudaStream>,
+100 | |         input: &CudaSlice<f32>,
+...   |
+105 | |         out_features: usize,
+106 | |     ) -> Result<CudaSlice<f32>, String>;
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (8/7)
+   --> src/kernels/mod.rs:107:5
+    |
+107 | /     fn gemv_batched_weight(
+108 | |         &self,
+109 | |         stream: &Arc<CudaStream>,
+110 | |         input: &CudaSlice<f32>,
+...   |
+115 | |         out_features: usize,
+116 | |     ) -> Result<CudaSlice<f32>, String>;
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: methods called `new` usually take no `self`
+  --> src/kv_cache.rs:25:9
+   |
+25 |         &self,
+   |         ^^^^^
+   |
+   = help: consider choosing a less ambiguous name
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#wrong_self_convention
+   = note: `#[warn(clippy::wrong_self_convention)]` on by default
+
+warning: methods called `new` usually return `Self`
+  --> src/kv_cache.rs:24:5
+   |
+24 | /     fn new(
+25 | |         &self,
+26 | |         stream: &Arc<CudaStream>,
+27 | |         shape: KVCacheShape,
+28 | |         initial_capacity: usize,
+29 | |     ) -> Result<Box<dyn KVCacheState>, String>;
+   | |_______________________________________________^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#new_ret_no_self
+   = note: `#[warn(clippy::new_ret_no_self)]` on by default
+
+warning: this function has too many arguments (8/7)
+  --> src/kv_cache.rs:63:5
+   |
+63 | /     fn append_prompt(
+64 | |         &mut self,
+65 | |         layer: usize,
+66 | |         start_position: usize,
+...  |
+71 | |         stream: &Arc<CudaStream>,
+72 | |     ) -> Result<(), String>;
+   | |___________________________^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (9/7)
+  --> src/kv_cache.rs:74:5
+   |
+74 | /     fn attend_decode(
+75 | |         &mut self,
+76 | |         layer: usize,
+77 | |         query: &CudaSlice<f32>,
+...  |
+83 | |         stream: &Arc<CudaStream>,
+84 | |     ) -> Result<CudaSlice<f32>, String>;
+   | |_______________________________________^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (10/7)
+  --> src/kv_cache.rs:86:5
+   |
+86 | /     fn attend_prefill(
+87 | |         &mut self,
+88 | |         layer: usize,
+89 | |         query: &CudaSlice<f32>,
+...  |
+96 | |         stream: &Arc<CudaStream>,
+97 | |     ) -> Result<CudaSlice<f32>, String>;
+   | |_______________________________________^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (8/7)
+   --> src/kv_cache.rs:196:5
+    |
+196 | /     pub fn append_prompt(
+197 | |         &mut self,
+198 | |         layer: usize,
+199 | |         start_position: usize,
+...   |
+204 | |         stream: &Arc<CudaStream>,
+205 | |     ) -> Result<(), String> {
+    | |___________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (9/7)
+   --> src/kv_cache.rs:210:5
+    |
+210 | /     pub fn attend_decode(
+211 | |         &mut self,
+212 | |         layer: usize,
+213 | |         query: &CudaSlice<f32>,
+...   |
+219 | |         stream: &Arc<CudaStream>,
+220 | |     ) -> Result<CudaSlice<f32>, String> {
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (10/7)
+   --> src/kv_cache.rs:233:5
+    |
+233 | /     pub fn attend_prefill(
+234 | |         &mut self,
+235 | |         layer: usize,
+236 | |         query: &CudaSlice<f32>,
+...   |
+243 | |         stream: &Arc<CudaStream>,
+244 | |     ) -> Result<CudaSlice<f32>, String> {
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (10/7)
+  --> src/model.rs:42:5
+   |
+42 | /     fn forward_token(
+43 | |         &self,
+44 | |         token_id: usize,
+45 | |         pos: usize,
+...  |
+52 | |         stream: &Arc<CudaStream>,
+53 | |     ) -> Result<CudaSlice<f32>, String>;
+   | |_______________________________________^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (10/7)
+  --> src/model.rs:58:5
+   |
+58 | /     fn forward_token_hidden(
+59 | |         &self,
+60 | |         token_id: usize,
+61 | |         pos: usize,
+...  |
+68 | |         stream: &Arc<CudaStream>,
+69 | |     ) -> Result<CudaSlice<f32>, String>;
+   | |_______________________________________^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (11/7)
+  --> src/model.rs:75:5
+   |
+75 | /     fn forward_prefill(
+76 | |         &self,
+77 | |         tokens: &[usize],
+78 | |         start_pos: usize,
+...  |
+86 | |         use_gemm: bool,
+87 | |     ) -> Result<CudaSlice<f32>, String>;
+   | |_______________________________________^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (10/7)
+   --> src/model.rs:285:5
+    |
+285 | /     fn forward_core(
+286 | |         &self,
+287 | |         token_id: usize,
+288 | |         pos: usize,
+...   |
+295 | |         stream: &Arc<CudaStream>,
+296 | |     ) -> Result<CudaSlice<f32>, String> {
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+
+warning: `Engine` (lib test) generated 47 warnings (run `cargo clippy --fix --lib -p Engine --tests -- ` to apply 18 suggestions)
+warning: `Engine` (lib) generated 47 warnings (47 duplicates)
+warning: this function has too many arguments (10/7)
+  --> examples/attention_decode_split_kv_bench.rs:7:1
+   |
+ 7 | / fn run(
+ 8 | |     attention: &AttentionKernel,
+ 9 | |     stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+10 | |     backend: DecodeAttentionBackend,
+...  |
+17 | |     head_dim: usize,
+18 | | ) -> Result<cudarc::driver::CudaSlice<f32>, String> {
+   | |___________________________________________________^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#too_many_arguments
+   = note: `#[warn(clippy::too_many_arguments)]` on by default
+
+warning: manual implementation of `.is_multiple_of()`
+  --> examples/attention_decode_split_kv_bench.rs:47:58
+   |
+47 |     if q_heads == 0 || kv_heads == 0 || head_dim == 0 || q_heads % kv_heads != 0 {
+   |                                                          ^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `!q_heads.is_multiple_of(kv_heads)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#manual_is_multiple_of
+   = note: `#[warn(clippy::manual_is_multiple_of)]` on by default
+
+warning: `Engine` (example "attention_decode_split_kv_bench") generated 2 warnings (run `cargo clippy --fix --example "attention_decode_split_kv_bench" -p Engine -- ` to apply 1 suggestion)
+warning: the variable `current_pos` is used as a loop counter
+    --> src/main.rs:1100:5
+     |
+1100 |     for generated_count in 0..max_tokens {
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: consider using: `for (current_pos, generated_count) in (host_tokens.len()..).zip((0..max_tokens))`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#explicit_counter_loop
+     = note: `#[warn(clippy::explicit_counter_loop)]` on by default
+
+warning: `Engine` (bin "Engine") generated 1 warning
+warning: `Engine` (bin "Engine" test) generated 1 warning (1 duplicate)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.09s

@@ -674,6 +674,274 @@ extern "C" __global__ void attention_prefill_flash_gqa_f16(
   }
 }
 
+// FlashAttention-2-style causal prefill for V100. Unlike the split-KV path,
+// this splits the *query* dimension: each CTA owns 64 packed (query position,
+// query head) rows and streams 32-key K/V tiles through them. Four warps each
+// own 16 rows; Q and the output accumulator stay in registers for the whole
+// key loop, and the online-softmax state is warp-local (shuffle reductions
+// only), so there are no block-wide softmax barriers. K and V use separate
+// shared buffers, which removes the transposed-V pass of the older kernel.
+//
+// Packed row r maps to query position r / heads_per_kv and query head
+// kv_head * heads_per_kv + r % heads_per_kv. The Volta m16n16k16 accumulator
+// layout (verified on sm_70 with this toolchain) lets each lane know which two
+// rows and four columns per fragment element it owns; that lets the kernel
+// rescale the register-resident output and write results without a
+// shared-memory round trip.
+__device__ __forceinline__ int wmma_acc_row_base(int lane) {
+  return (lane & 1) + (((lane >> 2) & 1) << 3) + ((lane >> 4) << 2);
+}
+
+__device__ __forceinline__ int wmma_acc_col_base(int lane) {
+  return (((lane >> 1) & 1) << 1) + (((lane >> 3) & 1) << 3);
+}
+
+template <int HEAD_DIM>
+__device__ void attention_prefill_flash_v2_gqa_f16_body(
+    const unsigned short* __restrict__ q,
+    const unsigned short* __restrict__ k_cache,
+    const unsigned short* __restrict__ v_cache,
+    unsigned short* __restrict__ output,
+    int start_pos,
+    int batch,
+    int num_q_heads,
+    int num_kv_heads) {
+  using namespace nvcuda;
+  constexpr int kWarps = 4;
+  constexpr int kQueryRows = kWarps * 16;
+  constexpr int kKeyTile = 32;
+  constexpr int kDBlocks = HEAD_DIM / 16;
+  constexpr int kPStride = kKeyTile + 8;
+  constexpr int kVecsPerRow = HEAD_DIM / 8;
+
+  __shared__ __align__(32) __half q_stage[16 * HEAD_DIM];
+  __shared__ __align__(32) __half k_tile[kKeyTile * HEAD_DIM];
+  __shared__ __align__(32) __half v_tile[kKeyTile * HEAD_DIM];
+  __shared__ __align__(32) __half p_tile[kWarps * 16 * kPStride];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int kv_head = blockIdx.y;
+  const int heads_per_kv = num_q_heads / num_kv_heads;
+  const int kv_dim = num_kv_heads * HEAD_DIM;
+  const int total_rows = batch * heads_per_kv;
+  const int row_start = blockIdx.x * kQueryRows;
+  const int flat_row_start = row_start + warp * 16;
+  const int total_kv_len = start_pos + batch;
+  const int row_end = min(row_start + kQueryRows, total_rows);
+  const int max_pos = (row_end - 1) / heads_per_kv;
+  const int query_limit = min(total_kv_len, start_pos + max_pos + 1);
+  const float scale = rsqrtf(static_cast<float>(HEAD_DIM));
+
+  if (row_start >= total_rows) return;
+
+  const int row_base = wmma_acc_row_base(lane);
+  const int col_base = wmma_acc_col_base(lane);
+  const int flat0 = flat_row_start + row_base;
+  const int flat1 = flat0 + 2;
+  const int query_pos0 = start_pos + (flat0 < total_rows ? flat0 / heads_per_kv : 0);
+  const int query_pos1 = start_pos + (flat1 < total_rows ? flat1 / heads_per_kv : 0);
+  const int output_row0 = flat0 < total_rows
+      ? (flat0 / heads_per_kv) * num_q_heads + kv_head * heads_per_kv + (flat0 % heads_per_kv)
+      : -1;
+  const int output_row1 = flat1 < total_rows
+      ? (flat1 / heads_per_kv) * num_q_heads + kv_head * heads_per_kv + (flat1 % heads_per_kv)
+      : -1;
+
+  // Stage Q one warp at a time through a 16-row buffer, then keep the
+  // fragments in registers for the complete key loop.
+  wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> q_frag[kDBlocks];
+  for (int stage_warp = 0; stage_warp < kWarps; ++stage_warp) {
+    if (warp == stage_warp) {
+      const int stage_row_start = row_start + stage_warp * 16;
+      for (int index = lane; index < 16 * HEAD_DIM; index += WARP_SIZE) {
+        const int row = index / HEAD_DIM;
+        const int dim = index % HEAD_DIM;
+        const int flat = stage_row_start + row;
+        __half value = __float2half(0.0f);
+        if (flat < total_rows) {
+          const int pos = flat / heads_per_kv;
+          const int head = flat - pos * heads_per_kv;
+          const int offset = (pos * num_q_heads + kv_head * heads_per_kv + head) * HEAD_DIM + dim;
+          value = reinterpret_cast<const __half*>(q)[offset];
+        }
+        q_stage[index] = value;
+      }
+    }
+    __syncthreads();
+    if (warp == stage_warp) {
+#pragma unroll
+      for (int d = 0; d < kDBlocks; ++d)
+        wmma::load_matrix_sync(q_frag[d], q_stage + d * 16, HEAD_DIM);
+    }
+    __syncthreads();
+  }
+
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_frag[kDBlocks];
+#pragma unroll
+  for (int d = 0; d < kDBlocks; ++d)
+    wmma::fill_fragment(o_frag[d], 0.0f);
+
+  float running_max0 = -1.0e30f;
+  float running_max1 = -1.0e30f;
+  float running_sum0 = 0.0f;
+  float running_sum1 = 0.0f;
+  __half* p_warp = p_tile + warp * 16 * kPStride;
+
+  for (int tile_start = 0; tile_start < query_limit; tile_start += kKeyTile) {
+    // The previous tile's PV must finish reading K/V before they are reused.
+    if (tile_start > 0) __syncthreads();
+
+    for (int vec = tid; vec < kKeyTile * kVecsPerRow; vec += blockDim.x) {
+      const int key = vec / kVecsPerRow;
+      const int col = vec - key * kVecsPerRow;
+      const int key_pos = tile_start + key;
+      uint4 kval = make_uint4(0, 0, 0, 0);
+      uint4 vval = make_uint4(0, 0, 0, 0);
+      if (key_pos < total_kv_len) {
+        const int offset = key_pos * kv_dim + kv_head * HEAD_DIM + col * 8;
+        kval = *reinterpret_cast<const uint4*>(k_cache + offset);
+        vval = *reinterpret_cast<const uint4*>(v_cache + offset);
+      }
+      reinterpret_cast<uint4*>(k_tile)[key * kVecsPerRow + col] = kval;
+      reinterpret_cast<uint4*>(v_tile)[key * kVecsPerRow + col] = vval;
+    }
+    __syncthreads();
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> score[2];
+#pragma unroll
+    for (int key_block = 0; key_block < 2; ++key_block)
+      wmma::fill_fragment(score[key_block], 0.0f);
+#pragma unroll
+    for (int d = 0; d < kDBlocks; ++d) {
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kb0;
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kb1;
+      wmma::load_matrix_sync(kb0, k_tile + 0 * HEAD_DIM + d * 16, HEAD_DIM);
+      wmma::load_matrix_sync(kb1, k_tile + 16 * HEAD_DIM + d * 16, HEAD_DIM);
+      wmma::mma_sync(score[0], q_frag[d], kb0, score[0]);
+      wmma::mma_sync(score[1], q_frag[d], kb1, score[1]);
+    }
+
+    // Apply the causal mask and find each row's tile max. Four lanes share a
+    // row (lane bits 1 and 3 select the column group), so XOR shuffles over
+    // masks 2 and 8 reduce the full 32 keys.
+    unsigned int valid_mask = 0;
+    float local_max0 = -1.0e30f;
+    float local_max1 = -1.0e30f;
+#pragma unroll
+    for (int key_block = 0; key_block < 2; ++key_block) {
+#pragma unroll
+      for (int element = 0; element < 8; ++element) {
+        const int col = col_base + (((element >> 2) & 1) << 2) + (element & 1);
+        const int key_pos = tile_start + key_block * 16 + col;
+        const bool valid = (element & 2) == 0
+            ? (output_row0 >= 0 && key_pos <= query_pos0)
+            : (output_row1 >= 0 && key_pos <= query_pos1);
+        const float value = valid ? score[key_block].x[element] * scale : -1.0e30f;
+        score[key_block].x[element] = value;
+        if (valid) valid_mask |= 1u << (key_block * 8 + element);
+        if ((element & 2) == 0)
+          local_max0 = fmaxf(local_max0, value);
+        else
+          local_max1 = fmaxf(local_max1, value);
+      }
+    }
+    float tile_max0 = local_max0;
+    float tile_max1 = local_max1;
+    tile_max0 = fmaxf(tile_max0, __shfl_xor_sync(0xffffffff, tile_max0, 2));
+    tile_max1 = fmaxf(tile_max1, __shfl_xor_sync(0xffffffff, tile_max1, 2));
+    tile_max0 = fmaxf(tile_max0, __shfl_xor_sync(0xffffffff, tile_max0, 8));
+    tile_max1 = fmaxf(tile_max1, __shfl_xor_sync(0xffffffff, tile_max1, 8));
+    const float next_max0 = fmaxf(running_max0, tile_max0);
+    const float next_max1 = fmaxf(running_max1, tile_max1);
+    const float alpha0 = expf(running_max0 - next_max0);
+    const float alpha1 = expf(running_max1 - next_max1);
+
+    // Convert to probabilities, write the FP16 P tile for the PV WMMA, and
+    // accumulate the row sums in the same pass.
+    float local_sum0 = 0.0f;
+    float local_sum1 = 0.0f;
+#pragma unroll
+    for (int key_block = 0; key_block < 2; ++key_block) {
+#pragma unroll
+      for (int element = 0; element < 8; ++element) {
+        const int row = row_base + (((element >> 1) & 1) << 1);
+        const int col = col_base + (((element >> 2) & 1) << 2) + (element & 1);
+        const bool valid = ((valid_mask >> (key_block * 8 + element)) & 1u) != 0;
+        const float probability = valid
+            ? expf(score[key_block].x[element] - ((element & 2) == 0 ? next_max0 : next_max1))
+            : 0.0f;
+        p_warp[row * kPStride + key_block * 16 + col] = __float2half(probability);
+        if ((element & 2) == 0)
+          local_sum0 += probability;
+        else
+          local_sum1 += probability;
+      }
+    }
+    float tile_sum0 = local_sum0;
+    float tile_sum1 = local_sum1;
+    tile_sum0 += __shfl_xor_sync(0xffffffff, tile_sum0, 2);
+    tile_sum1 += __shfl_xor_sync(0xffffffff, tile_sum1, 2);
+    tile_sum0 += __shfl_xor_sync(0xffffffff, tile_sum0, 8);
+    tile_sum1 += __shfl_xor_sync(0xffffffff, tile_sum1, 8);
+    running_sum0 = alpha0 * running_sum0 + tile_sum0;
+    running_sum1 = alpha1 * running_sum1 + tile_sum1;
+    running_max0 = next_max0;
+    running_max1 = next_max1;
+
+#pragma unroll
+    for (int d = 0; d < kDBlocks; ++d) {
+#pragma unroll
+      for (int element = 0; element < 8; ++element)
+        o_frag[d].x[element] *= (element & 2) == 0 ? alpha0 : alpha1;
+    }
+
+    __syncwarp();
+#pragma unroll
+    for (int key_block = 0; key_block < 2; ++key_block) {
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pa;
+      wmma::load_matrix_sync(pa, p_warp + key_block * 16, kPStride);
+#pragma unroll
+      for (int d = 0; d < kDBlocks; ++d) {
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vb;
+        wmma::load_matrix_sync(vb, v_tile + key_block * 16 * HEAD_DIM + d * 16, HEAD_DIM);
+        wmma::mma_sync(o_frag[d], pa, vb, o_frag[d]);
+      }
+    }
+  }
+
+  // Write the normalized output. The accumulator layout gives each lane the
+  // row and column of every element, so no shared-memory staging is needed.
+#pragma unroll
+  for (int d = 0; d < kDBlocks; ++d) {
+#pragma unroll
+    for (int element = 0; element < 8; ++element) {
+      const int col = col_base + (((element >> 2) & 1) << 2) + (element & 1);
+      const int output_row = (element & 2) == 0 ? output_row0 : output_row1;
+      if (output_row >= 0) {
+        const float sum = (element & 2) == 0 ? running_sum0 : running_sum1;
+        reinterpret_cast<__half*>(output)[output_row * HEAD_DIM + d * 16 + col]
+            = __float2half(o_frag[d].x[element] / sum);
+      }
+    }
+  }
+}
+
+extern "C" __global__ void attention_prefill_flash_v2_gqa_f16_64(
+    const unsigned short* q, const unsigned short* k_cache, const unsigned short* v_cache,
+    unsigned short* output, int start_pos, int batch, int num_q_heads, int num_kv_heads) {
+  attention_prefill_flash_v2_gqa_f16_body<64>(
+      q, k_cache, v_cache, output, start_pos, batch, num_q_heads, num_kv_heads);
+}
+
+extern "C" __global__ void attention_prefill_flash_v2_gqa_f16_128(
+    const unsigned short* q, const unsigned short* k_cache, const unsigned short* v_cache,
+    unsigned short* output, int start_pos, int batch, int num_q_heads, int num_kv_heads) {
+  attention_prefill_flash_v2_gqa_f16_body<128>(
+      q, k_cache, v_cache, output, start_pos, batch, num_q_heads, num_kv_heads);
+}
+
 extern "C" __global__ void cast_f32_to_f16(const float* input, unsigned short* output, int n) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) {

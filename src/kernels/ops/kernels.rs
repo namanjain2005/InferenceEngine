@@ -213,6 +213,8 @@ pub struct AttentionKernel {
     prefill_split_kv_reduce_f16: CudaFunction,
     prefill_flash_f16: [CudaFunction; 7],
     prefill_flash_gqa_f16: CudaFunction,
+    prefill_flash_v2_f16_64: CudaFunction,
+    prefill_flash_v2_f16_128: CudaFunction,
     cast_f32_to_f16: CudaFunction,
     cast_f16_to_f32: CudaFunction,
     _cutlass_module: Arc<CudaModule>,
@@ -229,6 +231,7 @@ pub enum PrefillAttentionBackend {
     CutlassFmha = 1,
     FlashLegacy = 2,
     SplitKv = 3,
+    FlashV2 = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,6 +388,8 @@ impl AttentionKernel {
             .try_into()
             .map_err(|_| "Unexpected FP16 prefill kernel count")?;
         let prefill_flash_gqa_f16 = load("attention_prefill_flash_gqa_f16")?;
+        let prefill_flash_v2_f16_64 = load("attention_prefill_flash_v2_gqa_f16_64")?;
+        let prefill_flash_v2_f16_128 = load("attention_prefill_flash_v2_gqa_f16_128")?;
         let cast_f32_to_f16 = load("cast_f32_to_f16")?;
         let cast_f16_to_f32 = load("cast_f16_to_f32")?;
 
@@ -447,6 +452,8 @@ impl AttentionKernel {
             prefill_split_kv_reduce_f16,
             prefill_flash_f16,
             prefill_flash_gqa_f16,
+            prefill_flash_v2_f16_64,
+            prefill_flash_v2_f16_128,
             cast_f32_to_f16,
             cast_f16_to_f32,
             _cutlass_module: cutlass_module,
@@ -486,6 +493,7 @@ impl AttentionKernel {
             1 => PrefillAttentionBackend::CutlassFmha,
             2 => PrefillAttentionBackend::FlashLegacy,
             3 => PrefillAttentionBackend::SplitKv,
+            4 => PrefillAttentionBackend::FlashV2,
             _ => PrefillAttentionBackend::Flash,
         }
     }
@@ -1166,7 +1174,42 @@ impl AttentionKernel {
                 })
             }
             .map_err(|e| format!("Launching CUTLASS FMHA FP16 prefill failed: {e}"))?;
-        } else if backend == PrefillAttentionBackend::Flash
+        } else if backend == PrefillAttentionBackend::FlashV2 && (head_dim == 64 || head_dim == 128)
+        {
+            // Query-tiled FlashAttention-2 path: four warps own 16 packed
+            // (position, head) rows each, Q and O stay in registers, and the
+            // online softmax is warp-local.
+            let n_kv_heads = checked_i32(num_kv_heads, "Attention KV heads")?;
+            let heads_per_kv = num_q_heads / num_kv_heads;
+            let total_rows = batch
+                .checked_mul(heads_per_kv)
+                .ok_or("FlashAttention-v2 packed row count overflow")?;
+            let grid_x = u32::try_from(total_rows.div_ceil(64))
+                .map_err(|_| "FlashAttention-v2 grid exceeds CUDA range")?;
+            let kernel = if head_dim == 64 {
+                &self.prefill_flash_v2_f16_64
+            } else {
+                &self.prefill_flash_v2_f16_128
+            };
+            let mut launch = stream.launch_builder(kernel);
+            launch.arg(&query);
+            launch.arg(k_cache);
+            launch.arg(v_cache);
+            launch.arg(&mut output_half);
+            launch.arg(&sp);
+            launch.arg(&b);
+            launch.arg(&nqh);
+            launch.arg(&n_kv_heads);
+            unsafe {
+                launch.launch(LaunchConfig {
+                    grid_dim: (grid_x, num_kv_heads as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(|e| format!("Launching FlashAttention-v2 FP16 prefill failed: {e}"))?;
+        } else if (backend == PrefillAttentionBackend::Flash
+            || backend == PrefillAttentionBackend::FlashV2)
             && head_dim <= 128
             && head_dim % 16 == 0
             && num_q_heads / num_kv_heads <= 8

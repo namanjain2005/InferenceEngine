@@ -756,7 +756,8 @@ The CUDA 12.4 / driver 550.144.03 environment exposed eight shared
 Tesla V100-SXM2-32GB devices. GPU utilization and free memory changed during
 the runs; see raw logs for commands, per-prompt timing, and token/logit results.
 Reproduction commands and benchmark interpretation are maintained in
-[`BENCHMARK.md`](BENCHMARK.md) and [`CUTLASS.md`](CUTLASS.md).
+[`BENCHMARK.md`](BENCHMARK.md) and [`CUTLASS.md`](CUTLASS.md). The query-tiled
+FlashAttention-2 path below is faster than this fused GQA kernel at 4K–8K.
 
 ## Split-KV decode attention (working-tree change against `dd79689`)
 
@@ -973,3 +974,241 @@ therefore stays opt-in and no automatic prefill threshold was introduced.
 The detailed context table, long-prompt timings, setup, commands, and raw logs
 are documented in [`BENCHMARK.md`](BENCHMARK.md) and
 [`benchmark-results/split-kv-decode-2026-12-03`](benchmark-results/split-kv-decode-2026-12-03).
+
+## Query-tiled FlashAttention-2 prefill (working tree against `c6f94e6`)
+
+Change summary: add an opt-in FlashAttention-2-style FP16 causal prefill kernel
+for the V100 path. Each CTA owns 64 packed `(query position, query head)` rows
+and streams 32-key K/V tiles. Four warps own 16 rows each; Q and the FP32
+output accumulator stay in registers for the whole key loop, and the online
+softmax is warp-local, reduced with XOR shuffles. K and V use separate shared
+buffers, so there is no transposed-V pass. The kernel needs two block barriers
+per key tile and no shared-memory output staging: the Volta `m16n16k16`
+accumulator layout is decoded per lane so each lane rescales and writes its own
+output elements. The kernel is templated on head dimension and instantiated for
+64 and 128; other head dimensions fall back to the existing fused GQA kernel.
+
+CLI/backend wiring: `--prefill-attention flash-v2` selects the path,
+`flash-vs-v2` and `v2-vs-cutlass` run A/B comparisons, and `all` includes it.
+It requires `--attention-format f16`. The existing `flash` path remains the
+default, so this is an opt-in change.
+
+Two diagnostic example targets were added:
+
+- `examples/attention_prefill_bench.rs` times the public
+  `AttentionKernel::forward_prefill_f16` path for Flash, FlashV2, split-KV, and
+  CUTLASS FMHA with deterministic inputs, and reports the max absolute
+  difference against Flash.
+- `examples/attention_prefill_edge_check.rs` checks Flash and FlashV2 against a
+  CPU FP32 reference across the 64-row CTA, 32-key tile, and
+  `start_pos`/KV-cache boundaries.
+
+`half` was added as a dev-dependency for deterministic FP16 inputs in these
+examples.
+
+Environment: Tesla V100-SXM2-32GB GPU 1, CUDA 12.4, driver 550.144.03. GPU 1
+was idle at the start of the isolated runs; other GPUs on the host were shared.
+All attention Q/K/V and KV cache used FP16. Projection weights and linear paths
+were: 0.5B F32/custom; 1.5B FP16/custom and FP16/cuBLAS; 3B and 7B
+FP16/cuBLAS; 14B INT8/custom. Timings are snapshots on a shared host, not a
+controlled multi-tenant benchmark.
+
+Measurement method:
+
+- Isolated attention: 3 timed iterations per sample, 5 alternating-order
+  samples, stream synchronization, and the median per-call time. The public
+  entry point includes Q/output FP16 casts, output allocation, kernel launch,
+  and synchronization.
+- Full-model contexts: `--bench-prefill --bench-repeat 3 --max-tokens 1`; the
+  printed value is the median of three synchronized full-model prefill calls.
+  Both paths received identical tokens and weights.
+- Prompt suite: `--max-tokens 48`, one run per prompt, decode pinned to
+  `--decode-attention baseline` to isolate prefill. Input tokens and the
+  post-prefill next token/logits were compared between paths.
+
+### Isolated attention benchmark
+
+The table is milliseconds per single attention layer. `Flash/V2` is the
+existing fused GQA Flash time divided by the new kernel's time. CUTLASS FMHA
+and split-KV are absolute times; split-KV is also shown relative to Flash in
+the text below. The last column is FlashV2's maximum absolute output difference
+from Flash.
+
+| Head shape | Context | Flash | FlashV2 | Flash/V2 | Split-KV | CUTLASS FMHA | V2 max diff vs Flash |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0.5B (14/2, D=64) | 512 | 0.4324 | 0.1407 | 3.07x | 0.8562 | 0.0937 | 1.526e-5 |
+| 0.5B (14/2, D=64) | 1,024 | 1.2209 | 0.2457 | 4.97x | 3.5010 | 0.2114 | 1.526e-5 |
+| 0.5B (14/2, D=64) | 2,048 | 3.7952 | 0.6619 | 5.73x | 12.4754 | 0.5577 | 1.526e-5 |
+| 0.5B (14/2, D=64) | 4,096 | 12.9099 | 1.8897 | 6.83x | 47.3656 | 1.9728 | 1.526e-5 |
+| 0.5B (14/2, D=64) | 8,192 | 48.8000 | 6.1851 | 7.89x | 193.3682 | 7.1415 | 1.526e-5 |
+| 1.5B/3B (12/2, D=128) | 512 | 0.4547 | 0.2019 | 2.25x | 0.8472 | 0.1262 | 3.815e-6 |
+| 1.5B/3B (12/2, D=128) | 1,024 | 1.2036 | 0.5205 | 2.31x | 3.1477 | 0.3075 | 3.815e-6 |
+| 1.5B/3B (12/2, D=128) | 2,048 | 4.0599 | 1.2400 | 3.27x | 12.1797 | 1.0310 | 3.815e-6 |
+| 1.5B/3B (12/2, D=128) | 4,096 | 14.8432 | 3.3114 | 4.48x | 47.2428 | 3.6856 | 3.815e-6 |
+| 1.5B/3B (12/2, D=128) | 8,192 | 56.7578 | 11.0599 | 5.13x | 185.9948 | 17.0546 | 3.815e-6 |
+| 7B (28/4, D=128) | 512 | 0.7210 | 0.4502 | 1.60x | 1.9275 | 0.2410 | 1.526e-5 |
+| 7B (28/4, D=128) | 1,024 | 2.2402 | 0.9290 | 2.41x | 7.1215 | 0.6603 | 1.526e-5 |
+| 7B (28/4, D=128) | 2,048 | 7.8384 | 2.4241 | 3.23x | 27.9143 | 2.3576 | 1.526e-5 |
+| 7B (28/4, D=128) | 4,096 | 29.0394 | 7.2366 | 4.01x | 108.5192 | 9.0467 | 1.526e-5 |
+| 7B (28/4, D=128) | 8,192 | 111.6031 | 24.6870 | 4.52x | 427.2061 | 39.2633 | 1.526e-5 |
+| 14B (40/8, D=128) | 512 | 1.3023 | 0.6324 | 2.06x | 2.8152 | 0.4508 | 6.104e-5 |
+| 14B (40/8, D=128) | 1,024 | 4.0771 | 1.3016 | 3.13x | 10.1529 | 0.9086 | 6.104e-5 |
+| 14B (40/8, D=128) | 2,048 | 14.9074 | 3.3614 | 4.43x | 39.6537 | 3.2458 | 6.104e-5 |
+| 14B (40/8, D=128) | 4,096 | 56.7386 | 10.2247 | 5.55x | 155.3477 | 13.0546 | 6.104e-5 |
+| 14B (40/8, D=128) | 8,192 | 221.4072 | 34.8935 | 6.35x | 614.0424 | 57.0065 | 6.104e-5 |
+
+The new kernel is 1.60–7.89x faster than the existing fused GQA Flash kernel
+across these shapes and contexts. Split-KV is 0.25–0.54x of Flash in the same
+runs, so it is not competitive for prefill. CUTLASS FMHA is faster through
+2K (its one-CTA-per-32-query-token grid exposes more parallelism at short
+contexts), while FlashV2 is faster at 4K and 8K, where the 64-row CTA and K/V
+reuse win. The largest FlashV2 output difference from Flash is 6.104e-5.
+
+### Full-model context benchmark
+
+All rows are end-to-end GEMM-plus-attention prefill, not isolated attention.
+The three context lengths around 2K cross the KV-cache growth boundary.
+
+| Model / weights / linear | Context | Flash | FlashV2 | Flash/V2 | Max logit diff | Token agreement |
+|---|---:|---:|---:|---:|---:|---|
+| Qwen2.5-0.5B / F32 / custom | 2,047 | 426.80ms | 355.17ms | 1.20x | 1.348e-2 | identical (1/1) |
+| Qwen2.5-0.5B / F32 / custom | 2,048 | 426.59ms | 355.83ms | 1.20x | 2.072e-2 | identical (1/1) |
+| Qwen2.5-0.5B / F32 / custom | 2,049 | 428.53ms | 359.79ms | 1.19x | 2.432e-2 | identical (1/1) |
+| Qwen2.5-0.5B / F32 / custom | 4,096 | 946.14ms | 681.59ms | 1.39x | 1.561e-2 | identical (1/1) |
+| Qwen2.5-0.5B / F32 / custom | 8,192 | 2.45s | 1.42s | 1.72x | 2.233e-2 | identical (1/1) |
+| Qwen2.5-1.5B / FP16 / custom | 1,024 | 666.41ms | 646.72ms | 1.03x | 8.874e-3 | identical (1/1) |
+| Qwen2.5-1.5B / FP16 / custom | 2,048 | 1.31s | 1.23s | 1.06x | 8.961e-3 | identical (1/1) |
+| Qwen2.5-1.5B / FP16 / custom | 4,096 | 2.72s | 2.40s | 1.13x | 1.495e-2 | identical (1/1) |
+| Qwen2.5-1.5B / FP16 / custom | 8,192 | 6.03s | 4.74s | 1.27x | 1.025e-2 | identical (1/1) |
+| Qwen2.5-1.5B / FP16 / cuBLAS | 1,024 | 97.05ms | 77.59ms | 1.25x | 1.782e-2 | identical (1/1) |
+| Qwen2.5-1.5B / FP16 / cuBLAS | 4,096 | 628.57ms | 307.19ms | 2.05x | 1.554e-2 | identical (1/1) |
+| Qwen2.5-1.5B / FP16 / cuBLAS | 8,192 | 2.01s | 724.95ms | 2.77x | 1.070e-2 | identical (1/1) |
+| Qwen2.5-3B / FP16 / cuBLAS | 1,024 | 156.25ms | 132.01ms | 1.18x | 3.331e-2 | identical (1/1) |
+| Qwen2.5-3B / FP16 / cuBLAS | 4,096 | 938.81ms | 556.94ms | 1.69x | 1.820e-1 | identical (1/1) |
+| Qwen2.5-3B / FP16 / cuBLAS | 8,192 | 2.83s | 1.29s | 2.19x | 1.773e-2 | identical (1/1) |
+| Qwen2.5-7B / FP16 / cuBLAS | 1,024 | 272.39ms | 234.58ms | 1.16x | 3.540e-2 | identical (1/1) |
+| Qwen2.5-7B / FP16 / cuBLAS | 4,096 | 1.59s | 999.57ms | 1.60x | 2.721e-2 | identical (1/1) |
+| Qwen2.5-7B / FP16 / cuBLAS | 8,192 | 4.72s | 2.27s | 2.08x | 1.430e-2 | identical (1/1) |
+| Qwen2.5-14B / INT8 / custom | 1,024 | 6.09s | 5.95s | 1.02x | 1.511e-2 | identical (1/1) |
+| Qwen2.5-14B / INT8 / custom | 4,096 | 24.88s | 22.65s | 1.10x | 7.913e-2 | identical (1/1) |
+| Qwen2.5-14B / INT8 / custom | 8,192 | 54.34s | 45.43s | 1.20x | 3.698e-2 | identical (1/1) |
+
+The 3B/4,096 max logit difference of 0.182 is the largest in the table. It is
+not a V2-only divergence: a direct 3B/4,096 comparison measured 0.156 between
+FlashV2 and CUTLASS FMHA and 0.117 between Flash and CUTLASS, with the same
+generated token in all cases. The difference is FP16 logit-level rounding
+spread, not a non-finite or correctness failure.
+
+A direct 1.5B cuBLAS FlashV2-vs-CUTLASS context run gives:
+
+| Context | FlashV2 | CUTLASS FMHA | FlashV2/CUTLASS | Max logit diff | Token agreement |
+|---:|---:|---:|---:|---:|---|
+| 1,024 | 80.01ms | 72.25ms | 1.11x | 1.835e-2 | identical (1/1) |
+| 4,096 | 308.89ms | 320.77ms | 0.96x | 2.637e-2 | identical (1/1) |
+| 8,192 | 723.55ms | 880.71ms | 0.82x | 1.877e-2 | identical (1/1) |
+
+The end-to-end savings also match the isolated per-layer savings times the
+layer count, which checks that the isolated benchmark measures the same work
+the model runs:
+
+| Model | Layers | 8K isolated Flash / V2 | Per-layer saving | Predicted full-model saving | Observed full-model saving |
+|---|---:|---:|---:|---:|---:|
+| Qwen2.5-0.5B | 24 | 48.80 / 6.19 ms | 42.62 ms | 1.023 s | 1.03 s |
+| Qwen2.5-1.5B | 28 | 56.76 / 11.06 ms | 45.70 ms | 1.280 s | 1.29 s (custom); 1.285 s (cuBLAS) |
+| Qwen2.5-3B | 36 | 56.76 / 11.06 ms | 45.70 ms | 1.645 s | 1.54 s |
+| Qwen2.5-7B | 28 | 111.60 / 24.69 ms | 86.91 ms | 2.434 s | 2.45 s |
+| Qwen2.5-14B | 48 | 221.41 / 34.89 ms | 186.51 ms | 8.953 s | 8.91 s |
+
+### Full prompt suite
+
+The full `BASE_PROMPTS.txt` suite ran on every available model with both
+linear backends where the resident weight set fit. All 12 prompts completed on
+every configuration, all logits were finite, and 107/108 token-ID comparisons
+were identical. The single divergence was Qwen2.5-3B prompt 4 (321 tokens) on
+the cuBLAS path, which diverged at token 42. The same prompt and attention
+paths matched with custom linear, a separate V2-vs-CUTLASS run on cuBLAS also
+diverged at token 42, and the isolated kernel matches the CPU reference at this
+length. The divergence is therefore a cuBLAS-path greedy near-tie rather than a
+kernel error.
+
+| Model / weights / linear | Prompts | Identical token IDs | Divergence | Max logit diff | Non-finite logits |
+|---|---:|---:|---|---:|---:|
+| Qwen2.5-0.5B / F32 / custom | 12 | 12 | none | 3.437e-2 | 0 |
+| Qwen2.5-0.5B / FP16 / cuBLAS | 12 | 12 | none | 1.279e-1 | 0 |
+| Qwen2.5-1.5B / FP16 / custom | 12 | 12 | none | 2.919e-2 | 0 |
+| Qwen2.5-1.5B / FP16 / cuBLAS | 12 | 12 | none | 1.098e-1 | 0 |
+| Qwen2.5-3B / FP16 / custom | 12 | 12 | none | 4.320e-2 | 0 |
+| Qwen2.5-3B / FP16 / cuBLAS | 12 | 11 | prompt 4 at token 42 | 6.117e-2 | 0 |
+| Qwen2.5-7B / FP16 / custom | 12 | 12 | none | 4.264e-2 | 0 |
+| Qwen2.5-7B / FP16 / cuBLAS | 12 | 12 | none | 4.790e-2 | 0 |
+| Qwen2.5-14B / INT8 / custom | 12 | 12 | none | 1.188e-1 | 0 |
+
+Long-prompt prefill timings from those runs (Flash / FlashV2):
+
+| Model / linear | ~1K prompt | ~4K prompt | ~8K prompt | Prompt token agreement |
+|---|---:|---:|---:|---|
+| Qwen2.5-0.5B / custom | 190.70 / 170.36 ms | 934.06 / 676.33 ms | 2.40 / 1.41 s | 12/12 |
+| Qwen2.5-0.5B / cuBLAS | 49.59 / 28.76 ms | 382.96 / 129.33 ms | 1.30 / 0.302 s | 12/12 |
+| Qwen2.5-1.5B / custom | 665.39 / 644.64 ms | 2.69 / 2.38 s | 5.95 / 4.70 s | 12/12 |
+| Qwen2.5-1.5B / cuBLAS | 96.72 / 77.11 ms | 620.37 / 305.42 ms | 1.96 / 0.722 s | 12/12 |
+| Qwen2.5-3B / custom | 1.35 / 1.33 s | 5.19 / 4.82 s | 11.06 / 9.57 s | 12/12 |
+| Qwen2.5-3B / cuBLAS | 154.82 / 131.62 ms | 925.00 / 549.97 ms | 2.76 / 1.28 s | 11/12 (prompt 4) |
+| Qwen2.5-7B / custom | 2.87 / 2.83 s | 11.70 / 11.10 s | 24.84 / 22.46 s | 12/12 |
+| Qwen2.5-7B / cuBLAS | 268.74 / 236.22 ms | 1.56 / 0.976 s | 4.63 / 2.26 s | 12/12 |
+| Qwen2.5-14B / custom | 6.08 / 5.94 s | 24.71 / 22.54 s | 53.68 / 45.01 s | 12/12 |
+
+Full per-prompt timings for every model are in [`BENCHMARK.md`](BENCHMARK.md).
+The raw prompt and context logs are in
+[`benchmark-results/flash-v2-prefill-2026-12-03`](benchmark-results/flash-v2-prefill-2026-12-03).
+
+### Edge checks and validation
+
+| Check | Result |
+|---|---|
+| `nvcc -ptx -arch=compute_70 -std=c++17 -O3 src/kernels/layer/attention.cu` | Passed; the new template instantiated for D=64 and D=128. The only warnings were pre-existing unused declarations. |
+| `cargo test --all-targets` | Passed: 2 library tests; binary and all example targets compiled and ran their zero-test harnesses. |
+| CPU-reference edge check, 44 configurations per path | Passed. Batches 1/2/31/32/33/63/64/65/127/128/129, `start_pos` 0 and 96, shapes (14/2, D=64) and (12/2, D=128). Worst max absolute difference was 3.154e-4 for both Flash and FlashV2. |
+| Isolated attention A/B, 20 shape/context cases | Passed; max FlashV2-vs-Flash output difference 6.104e-5; no non-finite outputs. |
+| Full-model context A/B, 21 cases | Passed; all generated token IDs matched; no non-finite logits. |
+| `BASE_PROMPTS.txt`, nine model/linear configurations | Passed; 107/108 token-ID comparisons identical; the 3B prompt-4 divergence is reproduced by V2-vs-CUTLASS. |
+| 3B V2-vs-CUTLASS prompt suite | 11/12 identical; the same prompt 4 diverges at token 42. |
+
+The edge check crosses the 64-row CTA boundary (batches 63/64/65 and
+127/128/129), the 32-key K/V tile boundary, and a non-zero `start_pos` that
+models KV-cache growth. The targeted cases are archived in
+`edge-check.log`; the benchmark and context logs are in the same result
+directory.
+
+### Reproduce
+
+```bash
+cargo build --release
+cargo test --all-targets
+
+# CPU-reference boundary check (requires a CUDA device)
+target/release/examples/attention_prefill_edge_check 1
+
+# Isolated attention, 1.5B/3B head shape
+target/release/examples/attention_prefill_bench 1 3 12 2 128 \
+  512,1024,2048,4096,8192
+
+# Full-model context A/B
+target/release/Engine --gpu 1 \
+  --model-dir models/Qwen2.5-1.5B-Instruct \
+  --linear cublas --weight-format f16 --attention-format f16 \
+  --prefill-attention flash-vs-v2 --decode-attention baseline \
+  --benchmark-contexts 1024,4096,8192 --bench-prefill \
+  --bench-repeat 3 --max-tokens 1
+
+# Full prompt suite A/B
+target/release/Engine --gpu 1 \
+  --model-dir models/Qwen2.5-1.5B-Instruct \
+  --linear cublas --weight-format f16 --attention-format f16 \
+  --prefill-attention flash-vs-v2 --decode-attention baseline \
+  --max-tokens 48
+```
+
+Use `--prefill-attention v2-vs-cutlass` for the direct CUTLASS comparison.
+The backend is opt-in and the existing `flash` path remains the default; the
+measured crossover on these shapes is between 2K and 4K, and FlashV2 is the
+faster choice at 4K–8K.

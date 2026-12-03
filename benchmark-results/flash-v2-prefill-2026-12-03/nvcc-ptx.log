@@ -1,0 +1,6 @@
+src/kernels/layer/attention.cu(226): warning #177-D: variable "SPLIT_KV_PREFILL_QUERY_ROWS" was declared but never referenced
+  constexpr int SPLIT_KV_PREFILL_QUERY_ROWS = 256;
+                ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+

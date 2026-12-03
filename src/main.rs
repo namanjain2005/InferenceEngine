@@ -68,8 +68,9 @@ struct Args {
 
     /// Attention implementation: `flash` (V100 WMMA FlashAttention with
     /// --attention-format f16; FP32 keeps the one-query implementation),
-    /// `flash-legacy` (one-query ablation), `cutlass-fmha` (alias `cutlass`),
-    /// `split-kv` (K/V-split causal prefill), `flash-vs-split-kv` (A/B),
+    /// `flash-v2` (query-tiled FlashAttention-2, f16 only), `flash-legacy`
+    /// (one-query ablation), `cutlass-fmha` (alias `cutlass`), `split-kv`
+    /// (K/V-split causal prefill), `flash-vs-split-kv` / `flash-vs-v2` (A/B),
     /// `both` (FlashAttention vs CUTLASS FMHA), or `all` for every path.
     #[arg(long, default_value = "flash")]
     prefill_attention: String,
@@ -167,11 +168,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let prefill_attention_modes = match args.prefill_attention.to_lowercase().as_str() {
         "flash" => vec![PrefillAttentionBackend::Flash],
+        "flash-v2" | "flashv2" | "v2" => vec![PrefillAttentionBackend::FlashV2],
         "flash-legacy" => vec![PrefillAttentionBackend::FlashLegacy],
         "split-kv" | "splitkv" => vec![PrefillAttentionBackend::SplitKv],
         "flash-vs-split-kv" | "both-split-kv" => vec![
             PrefillAttentionBackend::Flash,
             PrefillAttentionBackend::SplitKv,
+        ],
+        "flash-vs-v2" | "v2-vs-flash" => vec![
+            PrefillAttentionBackend::Flash,
+            PrefillAttentionBackend::FlashV2,
+        ],
+        "v2-vs-cutlass" | "cutlass-vs-v2" => vec![
+            PrefillAttentionBackend::FlashV2,
+            PrefillAttentionBackend::CutlassFmha,
         ],
         "cutlass-fmha" | "cutlass" | "fmha" => {
             vec![PrefillAttentionBackend::CutlassFmha]
@@ -182,13 +192,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
         "all" => vec![
             PrefillAttentionBackend::Flash,
+            PrefillAttentionBackend::FlashV2,
             PrefillAttentionBackend::FlashLegacy,
             PrefillAttentionBackend::CutlassFmha,
             PrefillAttentionBackend::SplitKv,
         ],
         other => {
             return Err(format!(
-                "Unknown --prefill-attention '{other}': expected flash, flash-legacy, split-kv, flash-vs-split-kv, cutlass-fmha, both, or all"
+                "Unknown --prefill-attention '{other}': expected flash, flash-v2, flash-legacy, split-kv, flash-vs-split-kv, flash-vs-v2, v2-vs-cutlass, cutlass-fmha, both, or all"
             )
             .into());
         }
@@ -216,6 +227,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if prefill_attention_modes.contains(&PrefillAttentionBackend::CutlassFmha) && !attention_f16 {
         return Err(
             "CUTLASS FMHA requires --attention-format f16 so its comparison uses FP16 Q/K/V and cache".into(),
+        );
+    }
+    if prefill_attention_modes.contains(&PrefillAttentionBackend::FlashV2) && !attention_f16 {
+        return Err(
+            "FlashAttention-v2 requires --attention-format f16 so its WMMA path uses FP16 Q/K/V and cache".into(),
         );
     }
     if !args.benchmark_contexts.is_empty() && !args.bench_prefill {
@@ -269,6 +285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|mode| match mode {
                 PrefillAttentionBackend::Flash if attention_f16 => "FlashAttention WMMA FP16",
                 PrefillAttentionBackend::Flash => "One-query online-softmax FP32",
+                PrefillAttentionBackend::FlashV2 => "FlashAttention-2 query-tiled FP16",
                 PrefillAttentionBackend::CutlassFmha => "CUTLASS FMHA",
                 PrefillAttentionBackend::FlashLegacy => "Legacy one-query attention",
                 PrefillAttentionBackend::SplitKv => "Split-KV causal prefill",
@@ -1294,28 +1311,33 @@ fn print_backend_comparison(outcomes: &[PromptOutcome]) {
     }
 }
 
+fn prefill_backend_name(backend: PrefillAttentionBackend) -> &'static str {
+    match backend {
+        PrefillAttentionBackend::Flash => "FlashAttention",
+        PrefillAttentionBackend::FlashV2 => "FlashAttention-2",
+        PrefillAttentionBackend::CutlassFmha => "CUTLASS FMHA",
+        PrefillAttentionBackend::FlashLegacy => "Legacy one-query",
+        PrefillAttentionBackend::SplitKv => "Split-KV FlashAttention",
+    }
+}
+
 fn print_attention_ab_comparison(results: &[(PrefillAttentionBackend, Vec<PromptOutcome>)]) {
-    let Some((_, flash)) = results
-        .iter()
-        .find(|(backend, _)| *backend == PrefillAttentionBackend::Flash)
-    else {
+    let Some((reference_backend, flash)) = results.first() else {
         return;
     };
-    println!("\n[Prefill attention comparison] CUDA FlashAttention is the reference");
     println!(
-        "| Linear backend | Compared path | Flash prefill | Other prefill | Flash/other | Max logit diff | Non-finite logits | Token agreement |"
+        "\n[Prefill attention comparison] {} is the reference",
+        prefill_backend_name(*reference_backend)
+    );
+    println!(
+        "| Linear backend | Compared path | Reference prefill | Other prefill | Reference/other | Max logit diff | Non-finite logits | Token agreement |"
     );
     println!("|---|---|---:|---:|---:|---:|---|");
     for (backend, other_runs) in results {
-        if *backend == PrefillAttentionBackend::Flash {
+        if backend == reference_backend {
             continue;
         }
-        let backend_name = match backend {
-            PrefillAttentionBackend::Flash => "FlashAttention",
-            PrefillAttentionBackend::CutlassFmha => "CUTLASS FMHA",
-            PrefillAttentionBackend::FlashLegacy => "Legacy one-query",
-            PrefillAttentionBackend::SplitKv => "Split-KV FlashAttention",
-        };
+        let backend_name = prefill_backend_name(*backend);
         for flash_run in flash {
             let Some(other_run) = other_runs.iter().find(|run| run.name == flash_run.name) else {
                 continue;

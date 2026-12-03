@@ -1,0 +1,22 @@
+GPU 1; head shape (14 Q, 2 KV, D=64); 3 iterations/sample
+context	backend	ms	vs flash	max abs diff
+512	flash	0.4324	1.00x	0.000e0
+512	flash-v2	0.1407	3.07x	1.526e-5
+512	split-kv	0.8562	0.50x	1.221e-4
+512	cutlass-fmha	0.0937	4.61x	1.526e-5
+1024	flash	1.2209	1.00x	0.000e0
+1024	flash-v2	0.2457	4.97x	1.526e-5
+1024	split-kv	3.5010	0.35x	1.221e-4
+1024	cutlass-fmha	0.2114	5.77x	1.526e-5
+2048	flash	3.7952	1.00x	0.000e0
+2048	flash-v2	0.6619	5.73x	1.526e-5
+2048	split-kv	12.4754	0.30x	1.221e-4
+2048	cutlass-fmha	0.5577	6.80x	1.526e-5
+4096	flash	12.9099	1.00x	0.000e0
+4096	flash-v2	1.8897	6.83x	1.526e-5
+4096	split-kv	47.3656	0.27x	1.221e-4
+4096	cutlass-fmha	1.9728	6.54x	1.526e-5
+8192	flash	48.8000	1.00x	0.000e0
+8192	flash-v2	6.1851	7.89x	1.526e-5
+8192	split-kv	193.3682	0.25x	1.221e-4
+8192	cutlass-fmha	7.1415	6.83x	1.526e-5
