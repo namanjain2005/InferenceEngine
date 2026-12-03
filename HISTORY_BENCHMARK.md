@@ -18,9 +18,9 @@ results for the 0.5B, 1.5B, and 3B models at those milestones.
 | `225e05b`, `c888479`, `6ce357c`, `d2dfbb3` | Run the built-in prompt set and improve prompts/output/error reporting | The complete suite is the nine cases in the tables below. All nine pass on current `main`. |
 | `e6b6999`, `0e655a7`, `5db359d`, `4a15196`, `214ffee` (attention experiment branches) | Try attention-before-softmax / attention-after-softmax variants, add comparison prompts, run all prompts, tile linear inputs | These branches establish parallel kernel experiments and prompt coverage. No per-branch timing tables were checked in; see `BENCHMARK.md` for the later measured prefill milestones. |
 | `c615f10`, `b84fd45`, `678b2ce` | Qwen family backend, sharded checkpoints, GPU argmax, expanded prompt coverage | `--check-model` passes for both available fixtures (1.5B and 3B). The full nine-prompt suite passes on both available models below. The 0.5B fixture is missing locally. |
-| `03990c8`, `9c20188`, `bab988f` | Blocked GEMM prefill plus fair warmup, same-work baseline, interleaved median-of-3 | Historical per-prompt measurements are in [BENCHMARK.md](BENCHMARK.md), including 9 prompts per model. At 321 tokens, loop-to-GEMM was 24.1x (0.5B), 16.2x (1.5B), and 13.7x (3B) in the revised tables. The current per-prompt measurements are below. |
-| `a942365`, `012db43`, `6522082`, `7ac105d`, `e0bf0b5` | cuBLAS backend, same-prompt comparison, non-finite reporting, GEMV decode | Historical per-prompt custom/cuBLAS timings and generated-token agreement are in [BENCHMARK.md](BENCHMARK.md) for 0.5B/1.5B/3B. Current runs compare both backends on all nine 1.5B and 3B prompts. |
-| `0b4f3e3`, `633e30c`, `d7de285` | Pad attention shared memory; fix softmax shared-memory race; document sanitizer and backend findings | `BENCHMARK.md` records the captured-input race check (15/60 NaN-producing launches before the barrier, 0/80 after) and long-prompt regression evidence. Current prompts 4 and 5 pass with zero non-finite logits. |
+| `03990c8`, `9c20188`, `bab988f` | Blocked GEMM prefill plus fair warmup, same-work baseline, interleaved median-of-3 | Historical per-prompt measurements were recorded in BENCHMARK.md at that milestone (see git history); at 321 tokens, loop-to-GEMM was 24.1x (0.5B), 16.2x (1.5B), and 13.7x (3B). Current measurements are in the relevant result sections below. |
+| `a942365`, `012db43`, `6522082`, `7ac105d`, `e0bf0b5` | cuBLAS backend, same-prompt comparison, non-finite reporting, GEMV decode | Historical per-prompt custom/cuBLAS timings and generated-token agreement were recorded in BENCHMARK.md at that milestone (see git history). Current runs compare both backends in the relevant result sections below. |
+| `0b4f3e3`, `633e30c`, `d7de285` | Pad attention shared memory; fix softmax shared-memory race; document sanitizer and backend findings | The captured-input race check (15/60 NaN-producing launches before the barrier, 0/80 after) and long-prompt regression evidence were recorded at that milestone; see git history and archived logs. Current prompts 4 and 5 pass with zero non-finite logits. |
 | `c923c74` | Geometric KV-cache growth and cache reuse in prefill benchmark | A separate 2070-token prompt crossed the 2048-token initial capacity, completed prefill, and exited successfully; details below. |
 
 The history contains small documentation, prompt, and bug-fix commits in
@@ -28,9 +28,10 @@ addition to these groups; they are included above rather than reported as
 separate performance claims. Timings cannot be attributed to every historical
 commit: most commits predate a stable per-prompt harness, and
 replaying arbitrary old revisions would mix changes in prompts, kernels,
-checkpoints, compiler output, and measurement methods. The per-case historic
-comparisons that can be reproduced from checked-in evidence remain in
-`BENCHMARK.md`.
+checkpoints, compiler output, and measurement methods. Per-case historic
+comparisons that can be reproduced from checked-in evidence are kept in this
+file and archived `benchmark-results/` logs; `BENCHMARK.md` focuses on the
+current setup.
 
 ## Current full-suite run
 
