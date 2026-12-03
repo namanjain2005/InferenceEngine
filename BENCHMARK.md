@@ -362,4 +362,4 @@ attention/cache, `--decode-attention auto`) showed 107/108 identical token-ID
 comparisons, 0 non-finite logits, and decode tok/s changes of 1.14x (0.5B FP16
 cuBLAS), 1.11x (1.5B FP16 cuBLAS), ~1.00x on custom/large D=128 configs where
 projection cost dominates short decode. Raw logs:
-[`benchmark-results/decode-v2-2026-12-03`](benchmark-results/decode-v2-2026-12-03).
+[`benchmark-results/decode-v2-2026-12-03`](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/decode-v2-2026-12-03).

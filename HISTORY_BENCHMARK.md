@@ -1292,4 +1292,4 @@ microbench cases as shown above.
 | Full BASE_PROMPTS 9 configs (new) | 107/108 identical; 0 non-finite; same 3B/cuBLAS prompt-4 near-tie. |
 | Full BASE_PROMPTS 9 configs (old) | Same correctness pattern for comparison. |
 
-Raw logs: `benchmark-results/decode-v2-2026-12-03/`.
+Raw logs: [`benchmark-results/decode-v2-2026-12-03`](https://github.com/namanjain2005/inferengeEngineLogs/tree/main/benchmark-results/decode-v2-2026-12-03).
