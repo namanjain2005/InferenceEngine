@@ -917,3 +917,32 @@ are in [`BENCHMARK.md`](BENCHMARK.md).
 | Isolated GQA shape microbenchmarks | Passed all 24 shape/length cases; max absolute output difference 8.367e-10. |
 | 1.5B and 3B prompt suites | 12/12 baseline/auto text matches per model; custom/cuBLAS IDs identical; zero non-finite logits. |
 | 7B and 14B prompt suites | 12/12 baseline/auto text matches per model; both runs completed successfully. |
+
+### Prefill control for split-KV dispatch
+
+Follow-up benchmark for commit `efc21f8`: compare the existing GEMM+attention
+prefill path with decode-attention policy set to `baseline` and `auto`. Each
+input length used `--bench-prefill --bench-repeat 3`; prefill time is the
+median of three repeated calls. All cases used Tesla V100-SXM2-32GB GPU 1,
+CUDA 12.4, driver 550.144.03, custom linear, and FP32 attention/cache. The
+1.5B/3B models used F32 projection weights; 7B/14B used INT8. Models were run
+serially on GPU 1. The 14B command used `--max-tokens 1` (zero decode steps)
+to isolate prefill; 1.5B/3B/7B used `--max-tokens 16`.
+
+Prefill medians in milliseconds are baseline / auto:
+
+| Model | 1,023 tokens | 2,048 tokens | 4,096 tokens | 8,192 tokens | Output match |
+|---|---:|---:|---:|---:|---|
+| Qwen2.5-1.5B | 720.45 / 721.36 | 1,580 / 1,580 | 3,720 / 3,720 | 10,350 / 10,340 | 4/4 |
+| Qwen2.5-3B | 1,420 / 1,410 | 2,970 / 2,970 | 6,870 / 6,860 | 18,450 / 18,460 | 4/4 |
+| Qwen2.5-7B | 2,950 / 2,950 | 6,230 / 6,230 | 13,600 / 13,600 | 33,760 / 33,760 | 4/4 |
+| Qwen2.5-14B | 6,360 / 6,350 | 12,950 / 12,950 | 29,280 / 29,270 | 74,150 / 74,150 | 4/4 |
+
+Across the 16 comparisons, auto's prefill medians differed by at most 0.7%
+from baseline. All four baseline/auto generated outputs matched per model.
+This confirms decode-attention dispatch leaves the prefill path unchanged;
+the long-context improvements apply to decode. Detailed per-context prefill
+and decode timings are in
+[`benchmark-results/split-kv-decode-2026-12-03/prefill-context-comparison.csv`](benchmark-results/split-kv-decode-2026-12-03/prefill-context-comparison.csv).
+All eight raw baseline/auto context logs are in the same result directory and
+use the prefix `prefill-contexts-qwen2.5-`.

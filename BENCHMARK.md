@@ -818,3 +818,40 @@ Per-shape isolated logs are
 [`14B`](benchmark-results/split-kv-decode-2026-12-03/kernel-microbench-qwen2.5-14b-f32.log).
 The prompt suite logs are in the same directory as
 `prompt-suite-qwen2.5-{1.5b,3b,7b,14b}-{baseline,auto}-{f32,int8}.log`.
+
+### Prefill control runs
+
+To check whether decode-attention dispatch affected prefill, I ran
+`--benchmark-contexts 1023,2048,4096,8192 --bench-prefill --bench-repeat 3`
+in baseline and auto modes on all four downloaded checkpoints. The timed
+quantity is the median of three GEMM+attention prefill calls; `--max-tokens 16`
+was used for 1.5B/3B/7B and `--max-tokens 1` for 14B to keep that very large
+model's run focused on prefill. Runs used custom linear, FP32 Q/K/V and cache,
+F32 projection weights on 1.5B/3B, and INT8 projection weights on 7B/14B.
+All used GPU 1 on the V100-SXM2-32GB, CUDA 12.4, driver 550.144.03.
+
+Each cell is baseline / auto prefill median in milliseconds:
+
+| Model / projection weights | 1,023 tokens | 2,048 tokens | 4,096 tokens | 8,192 tokens |
+|---|---:|---:|---:|---:|
+| Qwen2.5-1.5B / F32 | 720.45 / 721.36 | 1,580 / 1,580 | 3,720 / 3,720 | 10,350 / 10,340 |
+| Qwen2.5-3B / F32 | 1,420 / 1,410 | 2,970 / 2,970 | 6,870 / 6,860 | 18,450 / 18,460 |
+| Qwen2.5-7B / INT8 | 2,950 / 2,950 | 6,230 / 6,230 | 13,600 / 13,600 | 33,760 / 33,760 |
+| Qwen2.5-14B / INT8 | 6,360 / 6,350 | 12,950 / 12,950 | 29,280 / 29,270 | 74,150 / 74,150 |
+
+Auto prefill medians were within 0.7% of baseline across the 16 cases, which
+is consistent with ordinary run-to-run timing variation and confirms that
+the decode dispatch does not change the prefill implementation. The custom
+output text matched baseline at all 16 contexts. The 14B run generated one
+next token directly from prefill with zero decode steps; the other models also
+ran the requested 16-token cap, so their logs include separate decode timing.
+At contexts beyond the threshold, those decode times show the split-KV gain;
+the prefill medians remain unchanged.
+
+The per-context CSV includes prefill medians and deltas, decode times,
+generation counts, and output comparisons:
+[`prefill-context-comparison.csv`](benchmark-results/split-kv-decode-2026-12-03/prefill-context-comparison.csv).
+Raw output is archived in
+[`prefill-contexts-qwen2.5-1.5b-baseline-f32.log`](benchmark-results/split-kv-decode-2026-12-03/prefill-contexts-qwen2.5-1.5b-baseline-f32.log),
+[`prefill-contexts-qwen2.5-1.5b-auto-f32.log`](benchmark-results/split-kv-decode-2026-12-03/prefill-contexts-qwen2.5-1.5b-auto-f32.log),
+and matching baseline/auto logs for 3B, 7B, and 14B in that directory.
